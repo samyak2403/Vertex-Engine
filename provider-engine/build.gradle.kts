@@ -30,7 +30,7 @@ dependencies {
   api(libs.kotlinx.serialization.json)
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.androidx.core.ktx)
-  implementation(libs.okhttp)
+  api(libs.okhttp)
   implementation(libs.jsoup)
   implementation(libs.androidx.room.runtime)
   implementation(libs.androidx.room.ktx)
