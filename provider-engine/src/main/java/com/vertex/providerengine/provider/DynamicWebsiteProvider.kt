@@ -393,76 +393,16 @@ class DynamicWebsiteProvider(
     }
 
     override suspend fun getStreams(contentUrl: String): ProviderResult<List<MediaStream>> {
-        if (JsonLdParser.looksLikePlayableStream(contentUrl)) {
-            val direct = metadataExtractor.extractFromDirectStreamUrl(contentUrl).streams
-            return ProviderResult.ok(data = direct, source = contentUrl)
-        }
-
-        val res = requestManager.get(
-            url = contentUrl,
-            policy = buildSecurityPolicy(requireSameOrigin = false),
-            customHeaders = effectiveHeaders(),
-            useCache = true
+        val resolver = com.vertex.providerengine.discovery.UniversalStreamResolver(
+            requestManager = requestManager,
+            metadataExtractor = metadataExtractor,
+            spaRenderer = spaRenderer
         )
-        if (!res.success || res.data == null) {
-            return ProviderResult(
-                success = false,
-                data = null,
-                error = res.error,
-                source = contentUrl
-            )
-        }
-
-        val extracted = metadataExtractor.extractFromResponse(res.data, config.customRules)
-        val rawStreams = mutableListOf<MediaStream>()
-        rawStreams.addAll(extracted?.streams.orEmpty())
-
-        // If no streams found in static HTML and WebView fallback is enabled, check SPA rendered DOM & observed manifests
-        if (rawStreams.isEmpty() &&
-            res.data.mediaKind == ResponseMediaKind.HTML &&
-            config.webViewMode != WebViewMode.DISABLED &&
-            spaRenderer != null
-        ) {
-            val spaRes = spaRenderer.renderPage(
-                url = res.data.finalUrl,
-                policy = buildSecurityPolicy(requireSameOrigin = false),
-                userAgent = config.userAgentProfile.headerValue
-            )
-            if (spaRes != null) {
-                val fromSpaHtml = metadataExtractor.extractFromHtml(spaRes.renderedHtml, res.data.finalUrl, config.customRules)
-                rawStreams.addAll(fromSpaHtml?.streams.orEmpty())
-                spaRes.observedManifestUrls.forEachIndexed { idx, manifestUrl ->
-                    val format = JsonLdParser.detectStreamFormat(manifestUrl)
-                    rawStreams.add(
-                        MediaStream(
-                            id = "spa_manifest_${manifestUrl.hashCode()}_$idx",
-                            server = "SPA Network ${format.name}",
-                            url = manifestUrl,
-                            format = format
-                        )
-                    )
-                }
-            }
-        }
-
-        val streams = rawStreams
-            .filter { stream ->
-                val check = com.vertex.providerengine.network.UrlValidator.validate(
-                    stream.url,
-                    buildSecurityPolicy(requireSameOrigin = false)
-                )
-                check is com.vertex.providerengine.network.UrlValidationResult.Valid
-            }
-            .distinctBy { it.url }
-
-        return ProviderResult.ok(
-            data = streams,
-            source = res.data.finalUrl,
-            warnings = if (streams.isEmpty()) {
-                listOf("No publicly accessible HLS, DASH, M3U, or direct MP4/WebM streams were advertised on this page.")
-            } else {
-                emptyList()
-            }
+        return resolver.resolveStreams(
+            contentUrl = contentUrl,
+            config = config,
+            policy = buildSecurityPolicy(requireSameOrigin = false),
+            baseHeaders = effectiveHeaders()
         )
     }
 

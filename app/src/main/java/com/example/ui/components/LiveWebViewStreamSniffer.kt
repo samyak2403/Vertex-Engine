@@ -1,0 +1,518 @@
+package com.example.ui.components
+
+import android.annotation.SuppressLint
+import android.graphics.Bitmap
+import android.os.Handler
+import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Radar
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material3.Button
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.viewinterop.AndroidView
+import com.example.R
+import com.example.ui.theme.MonoFontFamily
+import com.example.ui.theme.TelemetryVerified
+import com.vertex.providerengine.models.MediaStream
+import com.vertex.providerengine.network.DomainNormalizer
+import com.vertex.providerengine.network.NetworkSecurityPolicy
+import com.vertex.providerengine.network.UrlValidationResult
+import com.vertex.providerengine.network.UrlValidator
+import com.vertex.providerengine.parser.DeepStreamExtractor
+import kotlinx.coroutines.delay
+import org.json.JSONArray
+import org.json.JSONTokener
+import java.io.ByteArrayInputStream
+import java.util.Locale
+import java.util.concurrent.CopyOnWriteArraySet
+
+@OptIn(ExperimentalLayoutApi::class)
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun LiveWebViewStreamSniffer(
+    targetUrl: String,
+    pageUrl: String,
+    embedOptions: List<MediaStream>,
+    allowHttp: Boolean,
+    userAgent: String,
+    capturedCount: Int,
+    lastCapturedStream: MediaStream?,
+    onSelectSnifferUrl: (String) -> Unit,
+    onStreamCaptured: (MediaStream) -> Unit,
+    onPlayCapturedInMedia3: (MediaStream) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val latestOnStreamCaptured by rememberUpdatedState(onStreamCaptured)
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val policy = remember(allowHttp) { NetworkSecurityPolicy(allowHttp = allowHttp) }
+    val seenUrls = remember(targetUrl) { CopyOnWriteArraySet<String>() }
+
+    var webViewRef by remember { mutableStateOf<WebView?>(null) }
+    var loadProgress by remember { mutableIntStateOf(0) }
+    var currentLoadedUrl by remember(targetUrl) { mutableStateOf(targetUrl) }
+
+    // Periodic lightweight DOM & Resource Timing probe while the user interacts with the player
+    LaunchedEffect(webViewRef, targetUrl) {
+        while (true) {
+            delay(2_200L)
+            val wv = webViewRef ?: continue
+            wv.evaluateJavascript(LIVE_MEDIA_PROBE_JS) { raw ->
+                val decoded = decodeJsString(raw) ?: return@evaluateJavascript
+                try {
+                    val arr = JSONArray(decoded)
+                    for (i in 0 until arr.length()) {
+                        val candidate = arr.optString(i).trim()
+                        val resolved = DomainNormalizer.resolveRelativeUrl(currentLoadedUrl, candidate) ?: continue
+                        if (!seenUrls.add(resolved)) continue
+                        if (UrlValidator.validate(resolved, policy) !is UrlValidationResult.Valid) continue
+                        val format = DeepStreamExtractor.classifyStreamFormat(resolved)
+                        if (DeepStreamExtractor.isPlayableDirectFormat(format)) {
+                            val captured = MediaStream(
+                                id = "live_dom_${resolved.hashCode()}",
+                                server = "Live Captured ${format.name}",
+                                url = resolved,
+                                quality = DeepStreamExtractor.inferQualityFromUrl(resolved),
+                                format = format,
+                                headers = DeepStreamExtractor.buildPlaybackHeaders(
+                                    sourcePageUrl = currentLoadedUrl,
+                                    userAgent = userAgent
+                                ),
+                                sourceOrigin = "LIVE_SNIFF"
+                            )
+                            latestOnStreamCaptured(captured)
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            try {
+                webViewRef?.stopLoading()
+                webViewRef?.destroy()
+                webViewRef = null
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    Column(
+        modifier = modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // Sniffer Control Header Strip
+        Surface(
+            shape = MaterialTheme.shapes.medium,
+            color = MaterialTheme.colorScheme.surface,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (capturedCount > 0) TelemetryVerified else MaterialTheme.colorScheme.primary
+                                )
+                        )
+                        Icon(
+                            imageVector = Icons.Default.Radar,
+                            contentDescription = stringResource(R.string.stream_sniffer_active_desc),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = if (capturedCount > 0) {
+                                    "SNIFFING LIVE • $capturedCount CAPTURED"
+                                } else {
+                                    stringResource(R.string.stream_sniffer_waiting)
+                                },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (capturedCount > 0) TelemetryVerified else MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = currentLoadedUrl,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = {
+                                if (webViewRef?.canGoBack() == true) {
+                                    webViewRef?.goBack()
+                                }
+                            },
+                            modifier = Modifier.testTag("sniffer_back_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.stream_sniffer_back)
+                            )
+                        }
+                        IconButton(
+                            onClick = { webViewRef?.reload() },
+                            modifier = Modifier.testTag("sniffer_reload_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = stringResource(R.string.stream_sniffer_reload)
+                            )
+                        }
+                    }
+                }
+
+                // Quick-switch chips between Main Page & discovered Embed Players
+                if (embedOptions.isNotEmpty()) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        if (pageUrl.isNotBlank()) {
+                            FilterChip(
+                                selected = targetUrl == pageUrl,
+                                onClick = { onSelectSnifferUrl(pageUrl) },
+                                label = { Text(stringResource(R.string.stream_sniffer_main_page)) },
+                                modifier = Modifier.testTag("sniffer_source_main_page")
+                            )
+                        }
+                        embedOptions.forEachIndexed { idx, embed ->
+                            FilterChip(
+                                selected = targetUrl == embed.url,
+                                onClick = { onSelectSnifferUrl(embed.url) },
+                                label = {
+                                    Text(
+                                        text = embed.server.take(24),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                modifier = Modifier.testTag("sniffer_source_embed_$idx")
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Interactive WebView Viewport (16:10 taller aspect ratio for easy Play-button tapping)
+        Surface(
+            shape = MaterialTheme.shapes.large,
+            color = Color.Black,
+            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+        ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
+                if (loadProgress in 1..99) {
+                    LinearProgressIndicator(
+                        progress = { loadProgress / 100f },
+                        modifier = Modifier.fillMaxWidth(),
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .aspectRatio(16f / 10f)
+                        .clip(MaterialTheme.shapes.large)
+                        .background(Color.Black)
+                        .testTag("live_webview_stream_sniffer")
+                ) {
+                    AndroidView(
+                        factory = { ctx ->
+                            WebView(ctx).apply {
+                                settings.apply {
+                                    javaScriptEnabled = true
+                                    domStorageEnabled = true
+                                    mediaPlaybackRequiresUserGesture = false
+                                    allowFileAccess = false
+                                    allowContentAccess = false
+                                    setSupportMultipleWindows(false)
+                                    javaScriptCanOpenWindowsAutomatically = false
+                                    useWideViewPort = true
+                                    loadWithOverviewMode = true
+                                    mixedContentMode = if (allowHttp) {
+                                        WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                                    } else {
+                                        WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                                    }
+                                    userAgentString = userAgent
+                                }
+
+                                try {
+                                    CookieManager.getInstance().setAcceptCookie(true)
+                                    CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                                } catch (_: Exception) {
+                                }
+
+                                webChromeClient = object : WebChromeClient() {
+                                    override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                        loadProgress = newProgress
+                                    }
+                                }
+
+                                webViewClient = object : WebViewClient() {
+                                    override fun shouldOverrideUrlLoading(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): Boolean {
+                                        val nextUrl = request?.url?.toString().orEmpty()
+                                        if (UrlValidator.validate(nextUrl, policy) !is UrlValidationResult.Valid) {
+                                            return true
+                                        }
+                                        // Block obvious pop-under ad redirects while keeping genuine navigations
+                                        val lower = nextUrl.lowercase(Locale.ROOT)
+                                        if (AD_REDIRECT_TOKENS.any { lower.contains(it) }) {
+                                            return true
+                                        }
+                                        return false
+                                    }
+
+                                    override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                        super.onPageStarted(view, url, favicon)
+                                        if (!url.isNullOrBlank()) {
+                                            currentLoadedUrl = url
+                                        }
+                                    }
+
+                                    override fun shouldInterceptRequest(
+                                        view: WebView?,
+                                        request: WebResourceRequest?
+                                    ): WebResourceResponse? {
+                                        val reqUrl = request?.url?.toString().orEmpty()
+                                        if (UrlValidator.validate(reqUrl, policy) !is UrlValidationResult.Valid) {
+                                            return WebResourceResponse(
+                                                "text/plain",
+                                                "UTF-8",
+                                                403,
+                                                "Blocked by Vertex Security Policy",
+                                                emptyMap(),
+                                                ByteArrayInputStream(ByteArray(0))
+                                            )
+                                        }
+
+                                        val reqHeaders = request?.requestHeaders.orEmpty()
+                                        val accept = reqHeaders.entries
+                                            .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+                                            ?.value
+                                        val format = DeepStreamExtractor.classifyStreamFormat(reqUrl, accept)
+
+                                        if (DeepStreamExtractor.isPlayableDirectFormat(format) && seenUrls.add(reqUrl)) {
+                                            val allowedHeaders = linkedMapOf<String, String>()
+                                            reqHeaders.forEach { (k, v) ->
+                                                val lk = k.lowercase(Locale.ROOT)
+                                                if ((lk == "referer" || lk == "origin" || lk == "user-agent") && v.isNotBlank()) {
+                                                    allowedHeaders[k] = v
+                                                }
+                                            }
+                                            val playbackHeaders = DeepStreamExtractor.buildPlaybackHeaders(
+                                                sourcePageUrl = currentLoadedUrl,
+                                                userAgent = userAgent,
+                                                existingHeaders = allowedHeaders
+                                            )
+                                            val captured = MediaStream(
+                                                id = "live_net_${reqUrl.hashCode()}",
+                                                server = "Live Captured ${format.name}",
+                                                url = reqUrl,
+                                                quality = DeepStreamExtractor.inferQualityFromUrl(reqUrl),
+                                                format = format,
+                                                headers = playbackHeaders,
+                                                sourceOrigin = "LIVE_SNIFF"
+                                            )
+                                            mainHandler.post {
+                                                latestOnStreamCaptured(captured)
+                                            }
+                                        }
+
+                                        return super.shouldInterceptRequest(view, request)
+                                    }
+                                }
+
+                                if (UrlValidator.validate(targetUrl, policy) is UrlValidationResult.Valid) {
+                                    loadUrl(targetUrl, mapOf("Referer" to pageUrl.ifBlank { targetUrl }))
+                                }
+                                webViewRef = this
+                            }
+                        },
+                        update = { view ->
+                            webViewRef = view
+                            if (view.tag != targetUrl && UrlValidator.validate(targetUrl, policy) is UrlValidationResult.Valid) {
+                                view.tag = targetUrl
+                                currentLoadedUrl = targetUrl
+                                view.loadUrl(targetUrl, mapOf("Referer" to pageUrl.ifBlank { targetUrl }))
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+        }
+
+        // Instant One-Tap Promotion Banner when a live stream is intercepted
+        AnimatedVisibility(
+            visible = lastCapturedStream != null,
+            enter = fadeIn() + slideInVertically { it / 3 },
+            exit = fadeOut()
+        ) {
+            lastCapturedStream?.let { captured ->
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                    border = BorderStroke(1.dp, TelemetryVerified)
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(end = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "Stream Captured (${captured.format.name}${captured.quality?.let { " • $it" } ?: ""})",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = TelemetryVerified
+                            )
+                            Text(
+                                text = captured.url,
+                                style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+
+                        Button(
+                            onClick = { onPlayCapturedInMedia3(captured) },
+                            modifier = Modifier.testTag("play_captured_in_media3_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.stream_play_in_media3),
+                                modifier = Modifier.padding(start = 4.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+private fun decodeJsString(raw: String?): String? {
+    if (raw.isNullOrBlank() || raw == "null") return null
+    return try {
+        JSONTokener(raw).nextValue()?.toString()
+    } catch (_: Exception) {
+        raw.trim('"')
+    }
+}
+
+private val AD_REDIRECT_TOKENS = listOf(
+    "popads.", "exoclick.", "propellerads.", "doubleclick.net", "googlesyndication.",
+    "adservice.google", "taboola.com", "outbrain.com", "mgid.com", "clickadu.", "juicyads."
+)
+
+private val LIVE_MEDIA_PROBE_JS = """
+    (function() {
+      try {
+        var found = [];
+        document.querySelectorAll('video, audio, source').forEach(function(el) {
+          var u = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file');
+          if (u && u.indexOf('blob:') !== 0) found.push(u);
+        });
+        if (window.performance && performance.getEntriesByType) {
+          performance.getEntriesByType('resource').forEach(function(e) {
+            if (e && e.name) found.push(e.name);
+          });
+        }
+        return JSON.stringify(found.slice(0, 60));
+      } catch (err) {
+        return '[]';
+      }
+    })();
+""".trimIndent()

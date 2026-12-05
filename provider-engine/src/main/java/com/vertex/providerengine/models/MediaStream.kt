@@ -9,6 +9,7 @@ enum class StreamFormat {
     MP4,
     WEBM,
     AUDIO,
+    EMBED,
     UNKNOWN
 }
 
@@ -37,5 +38,6 @@ data class MediaStream(
     val headers: Map<String, String> = emptyMap(),
     val subtitles: List<SubtitleTrack> = emptyList(),
     val isLive: Boolean = false,
-    val drmInformation: DrmInformation? = null
+    val drmInformation: DrmInformation? = null,
+    val sourceOrigin: String? = null
 )

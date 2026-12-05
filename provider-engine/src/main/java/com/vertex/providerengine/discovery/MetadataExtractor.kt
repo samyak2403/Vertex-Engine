@@ -13,13 +13,15 @@ import com.vertex.providerengine.parser.HtmlParser
 import com.vertex.providerengine.parser.JsonLdParser
 import com.vertex.providerengine.parser.JsonParser
 import com.vertex.providerengine.parser.M3uPlaylistParser
+import com.vertex.providerengine.parser.EmbedCandidate
 import org.jsoup.nodes.Document
 import java.util.Locale
 
 data class ExtractedDetailBundle(
     val metadata: MediaMetadata,
     val episodes: List<Episode>,
-    val streams: List<MediaStream>
+    val streams: List<MediaStream>,
+    val embedCandidates: List<EmbedCandidate> = emptyList()
 )
 
 class MetadataExtractor {
@@ -184,7 +186,8 @@ class MetadataExtractor {
         return ExtractedDetailBundle(
             metadata = metadata,
             episodes = episodes,
-            streams = streams
+            streams = streams,
+            embedCandidates = bundle.embedCandidates
         )
     }
 

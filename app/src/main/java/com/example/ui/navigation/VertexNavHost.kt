@@ -363,7 +363,12 @@ fun VertexEngineApp(
                         mediaTitle = route.mediaTitle,
                         okHttpClient = container.providerRepository.okHttpClient(),
                         onNavigateBack = { navController.popBackStack() },
-                        onSelectStream = detailViewModel::selectStream
+                        onSelectStream = detailViewModel::selectStream,
+                        onSetViewportMode = detailViewModel::setViewportMode,
+                        onSelectSnifferUrl = detailViewModel::selectSnifferUrl,
+                        onLiveStreamCaptured = detailViewModel::onLiveStreamCaptured,
+                        onPlayCapturedInMedia3 = detailViewModel::playCapturedInMedia3,
+                        onRetryDeepScan = detailViewModel::retryDeepStreamScan
                     )
                 }
 

@@ -407,19 +407,11 @@ object JsonLdParser {
     }
 
     fun detectStreamFormat(url: String): StreamFormat {
-        val clean = url.substringBefore('?').lowercase(Locale.ROOT)
-        return when {
-            clean.endsWith(".m3u8") -> StreamFormat.HLS
-            clean.endsWith(".mpd") -> StreamFormat.DASH
-            clean.endsWith(".mp4") || clean.endsWith(".m4v") -> StreamFormat.MP4
-            clean.endsWith(".webm") -> StreamFormat.WEBM
-            clean.endsWith(".mp3") || clean.endsWith(".aac") || clean.endsWith(".ogg") -> StreamFormat.AUDIO
-            else -> StreamFormat.UNKNOWN
-        }
+        return DeepStreamExtractor.classifyStreamFormat(url)
     }
 
     fun looksLikePlayableStream(url: String): Boolean {
-        return detectStreamFormat(url) != StreamFormat.UNKNOWN
+        return DeepStreamExtractor.looksLikePlayableStream(url)
     }
 
     private fun mapContentType(type: String?): ContentType {

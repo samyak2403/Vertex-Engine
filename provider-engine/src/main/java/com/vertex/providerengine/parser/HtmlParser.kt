@@ -26,15 +26,11 @@ data class HtmlParseBundle(
     val categoryCatalogs: List<CatalogItem>,
     val extractedPosts: List<MediaPost>,
     val extractedStreams: List<MediaStream>,
+    val embedCandidates: List<EmbedCandidate> = emptyList(),
     val looksLikeUnrenderedSpaShell: Boolean
 )
 
 object HtmlParser {
-
-    private val STREAM_URL_REGEX = Regex(
-        """https?://[^\s"'<>\\]+\.(?:m3u8|m3u|mpd|mp4|webm)(?:\?[^\s"'<>\\]*)?""",
-        RegexOption.IGNORE_CASE
-    )
 
     private val CATEGORY_HINTS = listOf(
         "movie", "movies", "film", "films", "show", "shows", "series", "tv",
@@ -64,7 +60,15 @@ object HtmlParser {
         val (searchEndpoints, openSearchUrls) = discoverSearchEndpoints(document, baseUrl, jsonLd.searchUrlTemplate)
         val jsonApiHints = discoverPublicJsonHints(document, html, baseUrl)
         val catalogs = discoverCategoryLinks(document, baseUrl)
-        val htmlStreams = extractVideoAndManifestStreams(document, html, baseUrl, openGraph)
+        val deepResult = DeepStreamExtractor.extractFromHtmlAndScripts(
+            document = document,
+            rawHtml = html,
+            baseUrl = baseUrl,
+            customRules = customRules
+        )
+        val ogExtras = extractOpenGraphVideoOrEmbed(openGraph, baseUrl, deepResult.subtitles)
+        val htmlStreams = (deepResult.streams + ogExtras.first).distinctBy { it.url }
+        val allEmbeds = (deepResult.embedCandidates + ogExtras.second).distinctBy { it.url }
 
         val mergedPosts = if (customRules.hasCssRules && domClusters.posts.isNotEmpty()) {
             (domClusters.posts + jsonLd.posts + hydration.posts).distinctBy { it.contentUrl }
@@ -72,8 +76,7 @@ object HtmlParser {
             (jsonLd.posts + hydration.posts + domClusters.posts).distinctBy { it.contentUrl }
         }
 
-        val mergedStreams = (jsonLd.streams + hydration.streams + htmlStreams)
-            .distinctBy { it.url }
+        val mergedStreams = DeepStreamExtractor.rankStreams(jsonLd.streams + hydration.streams + htmlStreams)
 
         val looksLikeSpaShell = detectUnrenderedSpaShell(document, mergedPosts)
 
@@ -91,6 +94,7 @@ object HtmlParser {
             categoryCatalogs = catalogs,
             extractedPosts = mergedPosts,
             extractedStreams = mergedStreams,
+            embedCandidates = allEmbeds,
             looksLikeUnrenderedSpaShell = looksLikeSpaShell
         )
     }
@@ -292,75 +296,34 @@ object HtmlParser {
         return items.distinctBy { it.sourceUrl }.take(20)
     }
 
-    private fun extractVideoAndManifestStreams(
-        document: Document,
-        rawHtml: String,
+    private fun extractOpenGraphVideoOrEmbed(
+        openGraph: OpenGraphData,
         baseUrl: String,
-        openGraph: OpenGraphData
-    ): List<MediaStream> {
-        val streams = mutableListOf<MediaStream>()
-        val subtitles = document.select("video track[src]").mapNotNull { track ->
-            val src = DomainNormalizer.resolveRelativeUrl(baseUrl, track.attr("src")) ?: return@mapNotNull null
-            SubtitleTrack(
-                url = src,
-                language = track.attr("srclang").takeIf { it.isNotBlank() },
-                label = track.attr("label").takeIf { it.isNotBlank() }
-            )
-        }
-
-        // Standard HTML5 <video>, <audio>, and <source> tags
-        document.select("video[src], video source[src], audio[src], audio source[src], [data-video-url], [data-stream-url]").forEachIndexed { idx, el ->
-            val rawSrc = el.attr("src")
-                .ifBlank { el.attr("data-video-url") }
-                .ifBlank { el.attr("data-stream-url") }
-            val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, rawSrc) ?: return@forEachIndexed
-            val format = JsonLdParser.detectStreamFormat(resolved)
-            streams.add(
+        subtitles: List<SubtitleTrack>
+    ): Pair<List<MediaStream>, List<EmbedCandidate>> {
+        val ogVideo = openGraph.videoUrl ?: return emptyList<MediaStream>() to emptyList()
+        val format = DeepStreamExtractor.classifyStreamFormat(ogVideo)
+        return if (DeepStreamExtractor.isPlayableDirectFormat(format)) {
+            listOf(
                 MediaStream(
-                    id = "html_media_${resolved.hashCode()}_$idx",
-                    server = "HTML5 Media Element",
-                    url = resolved,
-                    quality = el.attr("size").takeIf { it.isNotBlank() }?.let { "${it}p" }
-                        ?: el.attr("label").takeIf { it.isNotBlank() },
+                    id = "og_video_${ogVideo.hashCode()}",
+                    server = "Open Graph Video",
+                    url = ogVideo,
                     format = format,
-                    subtitles = subtitles
+                    headers = DeepStreamExtractor.buildPlaybackHeaders(baseUrl),
+                    subtitles = subtitles,
+                    sourceOrigin = "DIRECT"
+                )
+            ) to emptyList()
+        } else {
+            emptyList<MediaStream>() to listOf(
+                EmbedCandidate(
+                    url = ogVideo,
+                    label = "Open Graph Player Embed",
+                    parentUrl = baseUrl,
+                    priority = 6
                 )
             )
         }
-
-        // Open Graph video URL if playable format
-        openGraph.videoUrl?.let { ogVideo ->
-            val format = JsonLdParser.detectStreamFormat(ogVideo)
-            if (format != com.vertex.providerengine.models.StreamFormat.UNKNOWN) {
-                streams.add(
-                    MediaStream(
-                        id = "og_video_${ogVideo.hashCode()}",
-                        server = "Open Graph Video",
-                        url = ogVideo,
-                        format = format,
-                        subtitles = subtitles
-                    )
-                )
-            }
-        }
-
-        // Publicly referenced HLS (.m3u8), M3U (.m3u), DASH (.mpd), and MP4/WebM streams in markup
-        STREAM_URL_REGEX.findAll(rawHtml).take(16).forEachIndexed { idx, match ->
-            val url = match.value.replace("\\/", "/")
-            val format = JsonLdParser.detectStreamFormat(url)
-            if (format != com.vertex.providerengine.models.StreamFormat.UNKNOWN) {
-                streams.add(
-                    MediaStream(
-                        id = "manifest_${url.hashCode()}_$idx",
-                        server = "Public ${format.name} Source",
-                        url = url,
-                        format = format,
-                        subtitles = subtitles
-                    )
-                )
-            }
-        }
-
-        return streams.distinctBy { it.url }
     }
 }

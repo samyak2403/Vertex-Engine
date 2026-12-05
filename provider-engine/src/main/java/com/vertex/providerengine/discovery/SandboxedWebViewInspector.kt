@@ -9,37 +9,51 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import com.vertex.providerengine.network.DomainNormalizer
 import com.vertex.providerengine.network.NetworkSecurityPolicy
 import com.vertex.providerengine.network.UrlValidationResult
 import com.vertex.providerengine.network.UrlValidator
+import com.vertex.providerengine.parser.DeepStreamExtractor
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONArray
+import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.coroutines.resume
+
+data class ObservedMediaRequest(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val mimeHint: String? = null,
+    val sourcePageUrl: String? = null
+)
 
 data class SpaRenderResult(
     val renderedHtml: String,
     val observedJsonEndpoints: List<String> = emptyList(),
     val observedManifestUrls: List<String> = emptyList(),
+    val observedMediaRequests: List<ObservedMediaRequest> = emptyList(),
+    val discoveredEmbedUrls: List<String> = emptyList(),
     val blockedRequestsCount: Int = 0
 )
 
 /**
  * Pluggable interface so JVM tests can mock SPA rendering while Android runtime uses
- * the strictly sandboxed headless WebView inspector.
+ * the strictly sandboxed headless WebView inspector & network media sniffer.
  */
 interface SpaPageRenderer {
     suspend fun renderPage(
         url: String,
         policy: NetworkSecurityPolicy,
         userAgent: String,
-        timeoutMs: Long = 8_000L
+        timeoutMs: Long = 10_000L
     ): SpaRenderResult?
 }
 
@@ -59,8 +73,10 @@ class AndroidSandboxedWebViewRenderer(
             return@withContext null
         }
 
+        val normalizedPageUrl = initialCheck.normalized.normalizedUrl
         val observedJsonUrls = CopyOnWriteArraySet<String>()
-        val observedManifests = CopyOnWriteArraySet<String>()
+        val observedMediaMap = ConcurrentHashMap<String, ObservedMediaRequest>()
+        val discoveredEmbeds = CopyOnWriteArraySet<String>()
         var blockedCount = 0
         var webView: WebView? = null
 
@@ -76,18 +92,23 @@ class AndroidSandboxedWebViewRenderer(
                     setSupportZoom(false)
                     setSupportMultipleWindows(false)
                     javaScriptCanOpenWindowsAutomatically = false
-                    mediaPlaybackRequiresUserGesture = true
-                    mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                    cacheMode = WebSettings.LOAD_NO_CACHE
+                    // Allow HTML5/HLS players to auto-initialize stream requests during headless sniff
+                    mediaPlaybackRequiresUserGesture = false
+                    mixedContentMode = if (policy.allowHttp) {
+                        WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                    } else {
+                        WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                    }
+                    cacheMode = WebSettings.LOAD_DEFAULT
                     userAgentString = userAgent
                 }
             }
 
             try {
-                CookieManager.getInstance().setAcceptCookie(false)
-                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, false)
+                CookieManager.getInstance().setAcceptCookie(true)
+                CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true)
             } catch (_: Exception) {
-                // Ignore if WebView cookie manager is unavailable in headless test env
+                // Ignore if WebView cookie manager is unavailable
             }
 
             val pageLoaded = withTimeoutOrNull(timeoutMs) {
@@ -119,27 +140,42 @@ class AndroidSandboxedWebViewRenderer(
                                 return emptyBlockedResponse()
                             }
 
-                            val lower = reqUrl.substringBefore('?').lowercase(Locale.ROOT)
-                            val accept = request?.requestHeaders?.entries
-                                ?.firstOrNull { it.key.equals("Accept", ignoreCase = true) }
+                            val headersMap = request?.requestHeaders.orEmpty()
+                            val accept = headersMap.entries
+                                .firstOrNull { it.key.equals("Accept", ignoreCase = true) }
                                 ?.value?.lowercase(Locale.ROOT).orEmpty()
 
-                            when {
-                                lower.endsWith(".m3u8") || lower.endsWith(".m3u") || lower.endsWith(".mpd") || lower.endsWith(".mp4") -> {
-                                    observedManifests.add(reqUrl)
-                                }
-                                lower.endsWith(".json") ||
-                                    lower.contains("/api/") ||
-                                    lower.contains("/graphql") ||
-                                    lower.contains("/wp-json/") ||
-                                    accept.contains("application/json") -> {
-                                    observedJsonUrls.add(reqUrl)
-                                }
-                                lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                                    lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".woff2") ||
-                                    lower.endsWith(".ttf") -> {
-                                    // Skip heavy binary asset downloads in headless inspection
-                                    return emptyBlockedResponse()
+                            val format = DeepStreamExtractor.classifyStreamFormat(reqUrl, accept)
+                            if (DeepStreamExtractor.isPlayableDirectFormat(format)) {
+                                val sanitizedHeaders = extractPlaybackHeadersFromRequest(
+                                    requestHeaders = headersMap,
+                                    fallbackPageUrl = normalizedPageUrl,
+                                    fallbackUserAgent = userAgent
+                                )
+                                observedMediaMap.putIfAbsent(
+                                    reqUrl,
+                                    ObservedMediaRequest(
+                                        url = reqUrl,
+                                        headers = sanitizedHeaders,
+                                        mimeHint = accept.takeIf { it.isNotBlank() },
+                                        sourcePageUrl = normalizedPageUrl
+                                    )
+                                )
+                            } else {
+                                val lower = reqUrl.substringBefore('?').lowercase(Locale.ROOT)
+                                when {
+                                    lower.endsWith(".json") ||
+                                        lower.contains("/api/") ||
+                                        lower.contains("/graphql") ||
+                                        lower.contains("/wp-json/") ||
+                                        accept.contains("application/json") -> {
+                                        observedJsonUrls.add(reqUrl)
+                                    }
+                                    lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                                        lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".woff2") ||
+                                        lower.endsWith(".ttf") || lower.endsWith(".svg") -> {
+                                        return emptyBlockedResponse()
+                                    }
                                 }
                             }
                             return super.shouldInterceptRequest(view, request)
@@ -157,18 +193,43 @@ class AndroidSandboxedWebViewRenderer(
                         }
                     }
 
-                    webView.loadUrl(initialCheck.normalized.normalizedUrl)
+                    webView.loadUrl(normalizedPageUrl)
                 }
             } ?: false
 
             if (!pageLoaded) return@withContext null
 
-            // Allow brief hydration window for SPA frameworks (React/Next/Nuxt/Vue) to populate DOM nodes
-            delay(1_100L)
+            // Allow hydration + lazy JS player initialization (exits early if stream is sniffed)
+            val maxWaitSteps = 6
+            for (step in 0 until maxWaitSteps) {
+                delay(450L)
+                if (observedMediaMap.isNotEmpty() && step >= 2) break
+            }
+
+            // Read-only DOM + Resource Timing probe for video/source/iframe/JS-loaded streams
+            val probeJson = withTimeoutOrNull(2_000L) {
+                suspendCancellableCoroutine<String?> { cont ->
+                    webView.evaluateJavascript(DOM_AND_MEDIA_PROBE_JS) { raw ->
+                        if (cont.isActive) {
+                            cont.resume(decodeEvaluateJsString(raw))
+                        }
+                    }
+                }
+            }
+            if (!probeJson.isNullOrBlank()) {
+                parseMediaProbeResult(
+                    probeJson = probeJson,
+                    baseUrl = normalizedPageUrl,
+                    userAgent = userAgent,
+                    policy = policy,
+                    observedMediaMap = observedMediaMap,
+                    discoveredEmbeds = discoveredEmbeds
+                )
+            }
 
             val renderedDom = withTimeoutOrNull(2_500L) {
                 suspendCancellableCoroutine<String?> { cont ->
-                    webView.evaluateJavascript("(function(){return document.documentElement.outerHTML;})()") { rawResult ->
+                    webView.evaluateJavascript("(function(){return document.documentElement ? document.documentElement.outerHTML : '';})()") { rawResult ->
                         val unescaped = decodeEvaluateJsString(rawResult)
                         if (cont.isActive) {
                             cont.resume(unescaped)
@@ -177,12 +238,15 @@ class AndroidSandboxedWebViewRenderer(
                 }
             }
 
-            if (renderedDom.isNullOrBlank()) return@withContext null
+            val mediaRequests = observedMediaMap.values.toList().take(20)
+            if (renderedDom.isNullOrBlank() && mediaRequests.isEmpty()) return@withContext null
 
             SpaRenderResult(
-                renderedHtml = renderedDom,
-                observedJsonEndpoints = observedJsonUrls.toList().take(8),
-                observedManifestUrls = observedManifests.toList().take(8),
+                renderedHtml = renderedDom.orEmpty(),
+                observedJsonEndpoints = observedJsonUrls.toList().take(10),
+                observedManifestUrls = mediaRequests.map { it.url },
+                observedMediaRequests = mediaRequests,
+                discoveredEmbedUrls = discoveredEmbeds.toList().take(10),
                 blockedRequestsCount = blockedCount
             )
         } catch (_: Exception) {
@@ -191,11 +255,69 @@ class AndroidSandboxedWebViewRenderer(
             try {
                 webView?.stopLoading()
                 webView?.clearHistory()
-                webView?.clearCache(true)
                 webView?.destroy()
             } catch (_: Exception) {
             }
         }
+    }
+
+    private fun parseMediaProbeResult(
+        probeJson: String,
+        baseUrl: String,
+        userAgent: String,
+        policy: NetworkSecurityPolicy,
+        observedMediaMap: ConcurrentHashMap<String, ObservedMediaRequest>,
+        discoveredEmbeds: CopyOnWriteArraySet<String>
+    ) {
+        try {
+            val obj = JSONObject(probeJson)
+            val mediaArray = obj.optJSONArray("mediaUrls") ?: JSONArray()
+            for (i in 0 until mediaArray.length()) {
+                val raw = mediaArray.optString(i).trim()
+                val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, raw) ?: continue
+                if (UrlValidator.validate(resolved, policy) !is UrlValidationResult.Valid) continue
+                val format = DeepStreamExtractor.classifyStreamFormat(resolved)
+                if (DeepStreamExtractor.isPlayableDirectFormat(format)) {
+                    observedMediaMap.putIfAbsent(
+                        resolved,
+                        ObservedMediaRequest(
+                            url = resolved,
+                            headers = DeepStreamExtractor.buildPlaybackHeaders(baseUrl, userAgent),
+                            sourcePageUrl = baseUrl
+                        )
+                    )
+                }
+            }
+            val iframeArray = obj.optJSONArray("iframes") ?: JSONArray()
+            for (i in 0 until iframeArray.length()) {
+                val raw = iframeArray.optString(i).trim()
+                val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, raw) ?: continue
+                if (UrlValidator.validate(resolved, policy) is UrlValidationResult.Valid) {
+                    discoveredEmbeds.add(resolved)
+                }
+            }
+        } catch (_: Exception) {
+            // Ignore malformed JS probe payloads gracefully
+        }
+    }
+
+    private fun extractPlaybackHeadersFromRequest(
+        requestHeaders: Map<String, String>,
+        fallbackPageUrl: String,
+        fallbackUserAgent: String
+    ): Map<String, String> {
+        val allowed = linkedMapOf<String, String>()
+        requestHeaders.forEach { (k, v) ->
+            val lower = k.lowercase(Locale.ROOT)
+            if (lower == "referer" || lower == "origin" || lower == "user-agent") {
+                if (v.isNotBlank()) allowed[k] = v
+            }
+        }
+        return DeepStreamExtractor.buildPlaybackHeaders(
+            sourcePageUrl = fallbackPageUrl,
+            userAgent = fallbackUserAgent,
+            existingHeaders = allowed
+        )
     }
 
     private fun decodeEvaluateJsString(raw: String?): String? {
@@ -216,5 +338,32 @@ class AndroidSandboxedWebViewRenderer(
             emptyMap(),
             ByteArrayInputStream(ByteArray(0))
         )
+    }
+
+    companion object {
+        private val DOM_AND_MEDIA_PROBE_JS = """
+            (function() {
+              try {
+                var media = [];
+                var iframes = [];
+                document.querySelectorAll('video, audio, source').forEach(function(el) {
+                  var u = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file');
+                  if (u && u.indexOf('blob:') !== 0) media.push(u);
+                });
+                document.querySelectorAll('iframe, embed').forEach(function(el) {
+                  var s = el.src || el.getAttribute('data-src') || el.getAttribute('data-embed');
+                  if (s && s.indexOf('about:') !== 0 && s.indexOf('javascript:') !== 0) iframes.push(s);
+                });
+                if (window.performance && performance.getEntriesByType) {
+                  performance.getEntriesByType('resource').forEach(function(e) {
+                    if (e && e.name) media.push(e.name);
+                  });
+                }
+                return JSON.stringify({ mediaUrls: media.slice(0, 80), iframes: iframes.slice(0, 15) });
+              } catch (err) {
+                return JSON.stringify({ mediaUrls: [], iframes: [] });
+              }
+            })();
+        """.trimIndent()
     }
 }

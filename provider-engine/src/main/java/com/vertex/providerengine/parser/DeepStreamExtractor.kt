@@ -1,0 +1,773 @@
+package com.vertex.providerengine.parser
+
+import com.vertex.providerengine.models.CustomSelectorRules
+import com.vertex.providerengine.models.MediaStream
+import com.vertex.providerengine.models.StreamFormat
+import com.vertex.providerengine.models.SubtitleTrack
+import com.vertex.providerengine.network.DomainNormalizer
+import org.jsoup.nodes.Document
+import java.net.URI
+import java.net.URLDecoder
+import java.util.Locale
+
+data class EmbedCandidate(
+    val url: String,
+    val label: String,
+    val parentUrl: String,
+    val priority: Int = 0
+)
+
+data class DeepStreamExtractionResult(
+    val streams: List<MediaStream> = emptyList(),
+    val embedCandidates: List<EmbedCandidate> = emptyList(),
+    val subtitles: List<SubtitleTrack> = emptyList(),
+    val traceNotes: List<String> = emptyList()
+)
+
+/**
+ * Multi-pass universal stream and player-embed extractor.
+ * Handles HTML5 video/audio elements, unescaped JS/JSON player configs, protocol-relative and
+ * relative media URLs, Base64/URL-encoded literals, subtitle tracks, and iframe/server embeds.
+ */
+object DeepStreamExtractor {
+
+    private val NON_MEDIA_EXTENSIONS = setOf(
+        ".js", ".mjs", ".css", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg", ".ico",
+        ".woff", ".woff2", ".ttf", ".eot", ".otf", ".vtt", ".srt", ".ass", ".ssa",
+        ".pdf", ".zip", ".rar", ".gz", ".map", ".txt", ".wasm"
+    )
+
+    private val BLOCKED_EMBED_HOST_TOKENS = listOf(
+        "googletagmanager.com",
+        "doubleclick.net",
+        "googlesyndication.com",
+        "google-analytics.com",
+        "googleadservices.com",
+        "adservice.google",
+        "facebook.com/plugins",
+        "connect.facebook.net",
+        "recaptcha",
+        "hcaptcha.com",
+        "challenges.cloudflare.com",
+        "disqus.com",
+        "platform.twitter.com",
+        "amazon-adsystem.com",
+        "taboola.com",
+        "outbrain.com",
+        "mgid.com",
+        "popads.net",
+        "exoclick.com",
+        "propellerads.com",
+        "mc.yandex.ru",
+        "hotjar.com",
+        "clarity.ms",
+        "intercom.io",
+        "zendesk.com"
+    )
+
+    private val PLAYER_EMBED_HINTS = listOf(
+        "embed", "player", "stream", "video", "watch", "iframe", "hls", "play",
+        "/e/", "/v/", "/f/", "/d/", "/w/", "vimeo", "dailymotion", "youtube.com/embed",
+        "youtube-nocookie.com/embed", "twitch.tv", "jwplayer", "vid", "filemoon",
+        "streamtape", "dood", "voe", "mp4upload", "mixdrop", "sibnet", "ok.ru/videoembed",
+        "vk.com/video_ext", "rumble.com/embed", "odysee.com", "bitchute.com/embed"
+    )
+
+    private val ABSOLUTE_STREAM_REGEX = Regex(
+        """https?://[^\s"'<>`\\)\]}]+\.(?:m3u8|m3u|mpd|mp4|m4v|webm|mkv|mov|mp3|aac|m4a|ogg|opus)(?:\?[^\s"'<>`\\)\]}]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PROTOCOL_RELATIVE_STREAM_REGEX = Regex(
+        """(?<=["'(=\s,])//[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}[^\s"'<>`\\)\]}]*\.(?:m3u8|m3u|mpd|mp4|m4v|webm|mkv|mov|mp3|aac|m4a)(?:\?[^\s"'<>`\\)\]}]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val RELATIVE_STREAM_REGEX = Regex(
+        """["'](/[^"'\s<>`\\)\]}]{2,500}\.(?:m3u8|m3u|mpd|mp4|m4v|webm|mkv|mov|mp3|aac|m4a)(?:\?[^"'\s<>`\\)\]}]*)?)["']""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PLAYER_CONFIG_URL_REGEX = Regex(
+        """(?:["']?(?:file|src|source|hls|dash|mp4|stream|streamUrl|stream_url|videoUrl|video_url|playbackUrl|playback_url|manifestUrl|manifest_url|contentUrl|hlsUrl|dashUrl|playlist|mediaUrl|media_url)["']?\s*[:=]\s*["'])([^"'\s<>]{5,1500})["']""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val LOAD_SOURCE_REGEX = Regex(
+        """(?:loadSource|attachSource|setSrc|setSource|initPlayer)\s*\(\s*["']([^"'\s<>]{5,1500})["']""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SUBTITLE_URL_REGEX = Regex(
+        """https?://[^\s"'<>`\\)\]}]+\.(?:vtt|srt)(?:\?[^\s"'<>`\\)\]}]*)?""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val ATOB_REGEX = Regex(
+        """atob\s*\(\s*["']([A-Za-z0-9+/=_-]{16,2048})["']\s*\)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val BASE64_HTTP_LITERAL_REGEX = Regex(
+        """["'](aHR0c[A-Za-z0-9+/=_-]{12,1500})["']"""
+    )
+
+    private val URL_ENCODED_HTTP_REGEX = Regex(
+        """https?%3A%2F%2F[^\s"'<>`\\)\]}]{8,1500}""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SCRIPT_EMBED_URL_REGEX = Regex(
+        """(?:["']?(?:embedUrl|embed_url|iframeUrl|iframe_url|playerUrl|player_url|iframe|embed)["']?\s*[:=]\s*["'])((?:https?:)?//[^"'\s<>]{6,1500})["']""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val QUALITY_REGEX = Regex(
+        """(?:^|[^a-z0-9])(2160p|4k|1440p|1080p|720p|480p|360p|240p)(?:[^a-z0-9]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun classifyStreamFormat(url: String, mimeHint: String? = null): StreamFormat {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return StreamFormat.UNKNOWN
+        val lowerFull = trimmed.lowercase(Locale.ROOT)
+        val cleanPath = lowerFull.substringBefore('?').substringBefore('#')
+        val query = lowerFull.substringAfter('?', "")
+        val mime = mimeHint?.lowercase(Locale.ROOT).orEmpty()
+
+        // Skip individual HLS/DASH media chunks so master/variant playlists aren't drowned out
+        if (cleanPath.endsWith(".ts") || cleanPath.endsWith(".m4s") || cleanPath.endsWith(".cmfv") || cleanPath.endsWith(".cmfa")) {
+            return StreamFormat.UNKNOWN
+        }
+
+        // Explicit MIME type detection works even for extensionless CDN URLs
+        when {
+            mime.contains("mpegurl") || mime.contains("application/vnd.apple.mpegurl") -> return StreamFormat.HLS
+            mime.contains("dash+xml") || mime.contains("application/dash") -> return StreamFormat.DASH
+            mime.contains("video/mp4") || mime.contains("video/quicktime") || mime.contains("video/x-matroska") -> return StreamFormat.MP4
+            mime.contains("video/webm") -> return StreamFormat.WEBM
+            mime.startsWith("audio/") -> return StreamFormat.AUDIO
+        }
+
+        if (NON_MEDIA_EXTENSIONS.any { cleanPath.endsWith(it) }) {
+            return StreamFormat.UNKNOWN
+        }
+
+        return when {
+            cleanPath.endsWith(".m3u8") || cleanPath.endsWith(".m3u") -> StreamFormat.HLS
+            cleanPath.endsWith(".mpd") -> StreamFormat.DASH
+            cleanPath.endsWith(".mp4") || cleanPath.endsWith(".m4v") || cleanPath.endsWith(".mov") || cleanPath.endsWith(".mkv") -> StreamFormat.MP4
+            cleanPath.endsWith(".webm") -> StreamFormat.WEBM
+            cleanPath.endsWith(".mp3") || cleanPath.endsWith(".aac") || cleanPath.endsWith(".m4a") ||
+                cleanPath.endsWith(".ogg") || cleanPath.endsWith(".opus") || cleanPath.endsWith(".flac") -> StreamFormat.AUDIO
+            // Query-string / CDN manifest hints for extensionless stream endpoints
+            query.contains(".m3u8") || query.contains("format=m3u8") || query.contains("type=hls") ||
+                (cleanPath.contains("/hls/") && (cleanPath.contains("master") || cleanPath.contains("playlist") || cleanPath.contains("index") || cleanPath.contains("manifest"))) -> StreamFormat.HLS
+            query.contains(".mpd") || query.contains("format=mpd") || query.contains("type=dash") ||
+                (cleanPath.contains("/dash/") && cleanPath.contains("manifest")) -> StreamFormat.DASH
+            query.contains("mime=video%2fmp4") || query.contains("mime=video/mp4") ||
+                (cleanPath.contains("/videoplayback") && !query.contains("mime=audio")) -> StreamFormat.MP4
+            query.contains("mime=video%2fwebm") || query.contains("mime=video/webm") -> StreamFormat.WEBM
+            query.contains("mime=audio%2f") || query.contains("mime=audio/") -> StreamFormat.AUDIO
+            else -> StreamFormat.UNKNOWN
+        }
+    }
+
+    fun isPlayableDirectFormat(format: StreamFormat): Boolean {
+        return format != StreamFormat.UNKNOWN && format != StreamFormat.EMBED
+    }
+
+    fun looksLikePlayableStream(url: String, mimeHint: String? = null): Boolean {
+        return isPlayableDirectFormat(classifyStreamFormat(url, mimeHint))
+    }
+
+    fun buildPlaybackHeaders(
+        sourcePageUrl: String?,
+        userAgent: String? = null,
+        existingHeaders: Map<String, String> = emptyMap()
+    ): Map<String, String> {
+        val headers = linkedMapOf<String, String>()
+        existingHeaders.forEach { (k, v) ->
+            if (k.isNotBlank() && v.isNotBlank()) {
+                headers[k] = v
+            }
+        }
+
+        if (!sourcePageUrl.isNullOrBlank()) {
+            val hasReferer = headers.keys.any { it.equals("Referer", ignoreCase = true) }
+            if (!hasReferer) {
+                headers["Referer"] = sourcePageUrl
+            }
+            val hasOrigin = headers.keys.any { it.equals("Origin", ignoreCase = true) }
+            if (!hasOrigin) {
+                extractOrigin(sourcePageUrl)?.let { headers["Origin"] = it }
+            }
+        }
+
+        if (!userAgent.isNullOrBlank()) {
+            val hasUa = headers.keys.any { it.equals("User-Agent", ignoreCase = true) }
+            if (!hasUa) {
+                headers["User-Agent"] = userAgent
+            }
+        }
+
+        return headers
+    }
+
+    fun extractOrigin(url: String): String? {
+        return try {
+            val uri = URI(url)
+            val scheme = uri.scheme ?: return null
+            val host = uri.host ?: return null
+            val portPart = if (uri.port != -1 && uri.port != 80 && uri.port != 443) ":${uri.port}" else ""
+            "$scheme://$host$portPart"
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun extractFromHtmlAndScripts(
+        document: Document,
+        rawHtml: String,
+        baseUrl: String,
+        userAgent: String? = null,
+        customRules: CustomSelectorRules = CustomSelectorRules(),
+        originTag: String = "SCRIPT"
+    ): DeepStreamExtractionResult {
+        val defaultHeaders = buildPlaybackHeaders(baseUrl, userAgent)
+        val streams = mutableListOf<MediaStream>()
+        val embedCandidates = mutableListOf<EmbedCandidate>()
+        val traceNotes = mutableListOf<String>()
+
+        // 1. Subtitles from HTML5 <track> + script .vtt/.srt references
+        val subtitles = extractSubtitles(document, rawHtml, baseUrl)
+
+        // 2. HTML5 <video>, <audio>, <source>, and common data-* media attributes
+        val mediaElements = document.select(
+            "video, audio, source, " +
+                "[data-video-url], [data-stream-url], [data-hls], [data-mp4], [data-m3u8], [data-mpd], " +
+                "[data-file], [data-video], [data-stream], [data-source], [data-src]"
+        )
+        val mediaAttrNames = listOf(
+            "src", "data-video-url", "data-stream-url", "data-hls", "data-mp4",
+            "data-m3u8", "data-mpd", "data-file", "data-video", "data-stream", "data-source", "data-src"
+        )
+        mediaElements.forEachIndexed { idx, el ->
+            val tagName = el.tagName().lowercase(Locale.ROOT)
+            // Avoid mistaking plain lazy-loaded <img> tags with data-src for streams
+            if (tagName == "img" || tagName == "picture" || tagName == "link") return@forEachIndexed
+            val typeHint = el.attr("type").takeIf { it.isNotBlank() }
+            for (attr in mediaAttrNames) {
+                val rawVal = el.attr(attr).trim()
+                if (rawVal.isEmpty()) continue
+                val resolved = resolveMediaUrl(baseUrl, rawVal) ?: continue
+                val format = classifyStreamFormat(resolved, typeHint)
+                if (isPlayableDirectFormat(format)) {
+                    val quality = el.attr("size").takeIf { it.isNotBlank() }?.let { "${it}p" }
+                        ?: el.attr("label").takeIf { it.isNotBlank() }
+                        ?: el.attr("data-quality").takeIf { it.isNotBlank() }
+                        ?: inferQualityFromUrl(resolved)
+                    streams.add(
+                        MediaStream(
+                            id = "html5_${resolved.hashCode()}_$idx",
+                            server = "HTML5 ${format.name} Element",
+                            url = resolved,
+                            quality = quality,
+                            format = format,
+                            headers = defaultHeaders,
+                            subtitles = subtitles,
+                            sourceOrigin = "DIRECT"
+                        )
+                    )
+                }
+            }
+        }
+
+        // 3. Custom CSS selector stream rules if user configured any
+        if (customRules.linkSelector.isNotBlank()) {
+            try {
+                document.select(customRules.linkSelector).forEachIndexed { idx, el ->
+                    val candidate = el.attr("href").ifBlank { el.attr("src") }.ifBlank { el.attr("data-src") }
+                    val resolved = resolveMediaUrl(baseUrl, candidate) ?: return@forEachIndexed
+                    val format = classifyStreamFormat(resolved)
+                    if (isPlayableDirectFormat(format)) {
+                        streams.add(
+                            MediaStream(
+                                id = "custom_rule_${resolved.hashCode()}_$idx",
+                                server = "Custom Rule ${format.name}",
+                                url = resolved,
+                                quality = inferQualityFromUrl(resolved),
+                                format = format,
+                                headers = defaultHeaders,
+                                subtitles = subtitles,
+                                sourceOrigin = "CUSTOM_RULE"
+                            )
+                        )
+                    }
+                }
+            } catch (_: Exception) {
+                // Ignore invalid CSS selectors gracefully
+            }
+        }
+
+        // 4. Unescaped HTML & script payload scan (handles \/, \u002F, &amp;, relative URLs, JWPlayer/Video.js/HLS.js)
+        val unescaped = unescapeWebPayload(rawHtml)
+        var scriptMatchesCount = 0
+
+        ABSOLUTE_STREAM_REGEX.findAll(unescaped).take(24).forEachIndexed { idx, match ->
+            val resolved = sanitizeCandidateUrl(match.value) ?: return@forEachIndexed
+            val format = classifyStreamFormat(resolved)
+            if (isPlayableDirectFormat(format)) {
+                scriptMatchesCount++
+                streams.add(
+                    MediaStream(
+                        id = "script_abs_${resolved.hashCode()}_$idx",
+                        server = "Script ${format.name} Source",
+                        url = resolved,
+                        quality = inferQualityFromUrl(resolved),
+                        format = format,
+                        headers = defaultHeaders,
+                        subtitles = subtitles,
+                        sourceOrigin = originTag
+                    )
+                )
+            }
+        }
+
+        PROTOCOL_RELATIVE_STREAM_REGEX.findAll(unescaped).take(16).forEachIndexed { idx, match ->
+            val resolved = resolveMediaUrl(baseUrl, match.value) ?: return@forEachIndexed
+            val format = classifyStreamFormat(resolved)
+            if (isPlayableDirectFormat(format)) {
+                scriptMatchesCount++
+                streams.add(
+                    MediaStream(
+                        id = "script_rel_${resolved.hashCode()}_$idx",
+                        server = "Script ${format.name} Source",
+                        url = resolved,
+                        quality = inferQualityFromUrl(resolved),
+                        format = format,
+                        headers = defaultHeaders,
+                        subtitles = subtitles,
+                        sourceOrigin = originTag
+                    )
+                )
+            }
+        }
+
+        RELATIVE_STREAM_REGEX.findAll(unescaped).take(16).forEachIndexed { idx, match ->
+            val rawPath = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (rawPath.startsWith("//")) return@forEachIndexed
+            val resolved = resolveMediaUrl(baseUrl, rawPath) ?: return@forEachIndexed
+            val format = classifyStreamFormat(resolved)
+            if (isPlayableDirectFormat(format)) {
+                scriptMatchesCount++
+                streams.add(
+                    MediaStream(
+                        id = "script_path_${resolved.hashCode()}_$idx",
+                        server = "Relative ${format.name} Source",
+                        url = resolved,
+                        quality = inferQualityFromUrl(resolved),
+                        format = format,
+                        headers = defaultHeaders,
+                        subtitles = subtitles,
+                        sourceOrigin = originTag
+                    )
+                )
+            }
+        }
+
+        // Player config key/value pairs (supports relative /hls/master.m3u8 & explicit video keys)
+        (PLAYER_CONFIG_URL_REGEX.findAll(unescaped) + LOAD_SOURCE_REGEX.findAll(unescaped))
+            .take(30)
+            .forEachIndexed { idx, match ->
+                val rawCandidate = match.groupValues.getOrNull(1)?.trim().orEmpty()
+                if (rawCandidate.isEmpty() || rawCandidate.startsWith("data:") || rawCandidate.startsWith("blob:")) {
+                    return@forEachIndexed
+                }
+                val resolved = resolveMediaUrl(baseUrl, rawCandidate) ?: return@forEachIndexed
+                val format = classifyStreamFormat(resolved)
+                if (isPlayableDirectFormat(format)) {
+                    scriptMatchesCount++
+                    streams.add(
+                        MediaStream(
+                            id = "player_cfg_${resolved.hashCode()}_$idx",
+                            server = "Player Config ${format.name}",
+                            url = resolved,
+                            quality = inferQualityFromUrl(resolved),
+                            format = format,
+                            headers = defaultHeaders,
+                            subtitles = subtitles,
+                            sourceOrigin = originTag
+                        )
+                    )
+                }
+            }
+
+        // 5. Base64 (atob / aHR0c...) and URL-encoded stream / embed payloads
+        var decodedHits = 0
+        val b64Candidates = linkedSetOf<String>()
+        ATOB_REGEX.findAll(unescaped).take(16).forEach { b64Candidates.add(it.groupValues[1]) }
+        BASE64_HTTP_LITERAL_REGEX.findAll(unescaped).take(16).forEach { b64Candidates.add(it.groupValues[1]) }
+
+        b64Candidates.forEachIndexed { idx, encoded ->
+            val decoded = decodeBase64Utf8(encoded) ?: return@forEachIndexed
+            val cleaned = unescapeWebPayload(decoded)
+            ABSOLUTE_STREAM_REGEX.findAll(cleaned).take(6).forEach { m ->
+                val resolved = sanitizeCandidateUrl(m.value) ?: return@forEach
+                val format = classifyStreamFormat(resolved)
+                if (isPlayableDirectFormat(format)) {
+                    decodedHits++
+                    streams.add(
+                        MediaStream(
+                            id = "b64_${resolved.hashCode()}_$idx",
+                            server = "Decoded ${format.name} Source",
+                            url = resolved,
+                            quality = inferQualityFromUrl(resolved),
+                            format = format,
+                            headers = defaultHeaders,
+                            subtitles = subtitles,
+                            sourceOrigin = "DECODED"
+                        )
+                    )
+                }
+            }
+            if (cleaned.startsWith("http://") || cleaned.startsWith("https://")) {
+                val singleUrl = sanitizeCandidateUrl(cleaned.substringBefore(' '))
+                if (singleUrl != null) {
+                    val format = classifyStreamFormat(singleUrl)
+                    if (isPlayableDirectFormat(format)) {
+                        decodedHits++
+                        streams.add(
+                            MediaStream(
+                                id = "b64_single_${singleUrl.hashCode()}_$idx",
+                                server = "Decoded ${format.name} Source",
+                                url = singleUrl,
+                                quality = inferQualityFromUrl(singleUrl),
+                                format = format,
+                                headers = defaultHeaders,
+                                subtitles = subtitles,
+                                sourceOrigin = "DECODED"
+                            )
+                        )
+                    } else if (looksLikeEmbedUrl(singleUrl)) {
+                        embedCandidates.add(
+                            EmbedCandidate(
+                                url = singleUrl,
+                                label = "Decoded Player Embed",
+                                parentUrl = baseUrl,
+                                priority = 7
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        URL_ENCODED_HTTP_REGEX.findAll(unescaped).take(16).forEachIndexed { idx, match ->
+            val decoded = try {
+                URLDecoder.decode(match.value, "UTF-8")
+            } catch (_: Exception) {
+                return@forEachIndexed
+            }
+            val resolved = sanitizeCandidateUrl(decoded) ?: return@forEachIndexed
+            val format = classifyStreamFormat(resolved)
+            if (isPlayableDirectFormat(format)) {
+                decodedHits++
+                streams.add(
+                    MediaStream(
+                        id = "urldec_${resolved.hashCode()}_$idx",
+                        server = "Decoded ${format.name} Source",
+                        url = resolved,
+                        quality = inferQualityFromUrl(resolved),
+                        format = format,
+                        headers = defaultHeaders,
+                        subtitles = subtitles,
+                        sourceOrigin = "DECODED"
+                    )
+                )
+            } else if (looksLikeEmbedUrl(resolved)) {
+                embedCandidates.add(
+                    EmbedCandidate(
+                        url = resolved,
+                        label = "Decoded Embed URL",
+                        parentUrl = baseUrl,
+                        priority = 6
+                    )
+                )
+            }
+        }
+
+        // 6. Embedded player iframes, <embed>, <object>, and server-switcher links
+        embedCandidates.addAll(extractEmbedCandidates(document, unescaped, baseUrl))
+
+        if (streams.isNotEmpty()) {
+            traceNotes.add("Deep extractor found ${streams.distinctBy { it.url }.size} stream(s) on ${shortHost(baseUrl)} (scripts=$scriptMatchesCount, decoded=$decodedHits).")
+        } else {
+            traceNotes.add("No direct streams in markup/scripts on ${shortHost(baseUrl)}; discovered ${embedCandidates.distinctBy { it.url }.size} embed candidate(s).")
+        }
+
+        return DeepStreamExtractionResult(
+            streams = streams.distinctBy { it.url },
+            embedCandidates = embedCandidates
+                .filterNot { it.url.equals(baseUrl, ignoreCase = true) }
+                .distinctBy { it.url }
+                .sortedByDescending { it.priority },
+            subtitles = subtitles,
+            traceNotes = traceNotes
+        )
+    }
+
+    fun extractEmbedCandidates(
+        document: Document,
+        unescapedHtml: String,
+        baseUrl: String
+    ): List<EmbedCandidate> {
+        val candidates = mutableListOf<EmbedCandidate>()
+
+        // Standard <iframe>, <embed>, and <object> player containers
+        val iframeAttrs = listOf("src", "data-src", "data-lazy-src", "data-embed", "data-frame", "data-url", "data-litespeed-src")
+        document.select("iframe, embed, object").forEachIndexed { idx, el ->
+            val rawUrl = iframeAttrs.firstNotNullOfOrNull { attr ->
+                el.attr(attr).trim().takeIf { it.isNotEmpty() && !it.startsWith("about:") && !it.startsWith("javascript:") }
+            } ?: el.attr("data").trim().takeIf { it.isNotEmpty() } ?: return@forEachIndexed
+
+            val resolved = resolveMediaUrl(baseUrl, rawUrl) ?: return@forEachIndexed
+            if (isBlockedEmbedUrl(resolved)) return@forEachIndexed
+            // Skip direct stream URLs (already captured as playable streams)
+            if (looksLikePlayableStream(resolved)) return@forEachIndexed
+
+            val title = el.attr("title").trim()
+                .ifBlank { el.attr("name").trim() }
+                .ifBlank { "Embedded Player ${idx + 1} (${shortHost(resolved)})" }
+
+            candidates.add(
+                EmbedCandidate(
+                    url = resolved,
+                    label = title,
+                    parentUrl = baseUrl,
+                    priority = scoreEmbedUrl(resolved, isIframeTag = true)
+                )
+            )
+        }
+
+        // Server-switcher buttons / tabs with data-embed / data-iframe / data-player / data-server-url
+        val serverAttrs = listOf("data-embed", "data-iframe", "data-player", "data-server-url", "data-video", "data-link")
+        document.select("[data-embed], [data-iframe], [data-player], [data-server-url]").forEachIndexed { idx, el ->
+            if (el.tagName().equals("iframe", ignoreCase = true)) return@forEachIndexed
+            val rawUrl = serverAttrs.firstNotNullOfOrNull { attr ->
+                el.attr(attr).trim().takeIf { it.startsWith("http://") || it.startsWith("https://") || it.startsWith("//") || it.startsWith("/") }
+            } ?: return@forEachIndexed
+            val resolved = resolveMediaUrl(baseUrl, rawUrl) ?: return@forEachIndexed
+            if (isBlockedEmbedUrl(resolved) || looksLikePlayableStream(resolved)) return@forEachIndexed
+            val label = el.text().trim().takeIf { it.length in 2..36 }
+                ?: "Server Tab ${idx + 1} (${shortHost(resolved)})"
+            candidates.add(
+                EmbedCandidate(
+                    url = resolved,
+                    label = label,
+                    parentUrl = baseUrl,
+                    priority = scoreEmbedUrl(resolved, isIframeTag = false) + 2
+                )
+            )
+        }
+
+        // Script-assigned embedUrl / iframeUrl / playerUrl values
+        SCRIPT_EMBED_URL_REGEX.findAll(unescapedHtml).take(12).forEachIndexed { idx, match ->
+            val rawUrl = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            val resolved = resolveMediaUrl(baseUrl, rawUrl) ?: return@forEachIndexed
+            if (isBlockedEmbedUrl(resolved) || looksLikePlayableStream(resolved)) return@forEachIndexed
+            candidates.add(
+                EmbedCandidate(
+                    url = resolved,
+                    label = "Script Embed ${idx + 1} (${shortHost(resolved)})",
+                    parentUrl = baseUrl,
+                    priority = scoreEmbedUrl(resolved, isIframeTag = false)
+                )
+            )
+        }
+
+        return candidates
+            .distinctBy { it.url }
+            .sortedByDescending { it.priority }
+            .take(10)
+    }
+
+    fun rankStreams(streams: List<MediaStream>): List<MediaStream> {
+        return streams
+            .distinctBy { it.url }
+            .sortedWith(
+                compareBy<MediaStream>(
+                    { streamFormatRank(it.format) },
+                    { originRank(it.sourceOrigin) },
+                    { if (it.drmInformation?.isProtected == true) 1 else 0 }
+                )
+            )
+    }
+
+    private fun streamFormatRank(format: StreamFormat): Int = when (format) {
+        StreamFormat.HLS -> 0
+        StreamFormat.DASH -> 1
+        StreamFormat.MP4 -> 2
+        StreamFormat.WEBM -> 3
+        StreamFormat.AUDIO -> 4
+        StreamFormat.EMBED -> 8
+        StreamFormat.UNKNOWN -> 9
+    }
+
+    private fun originRank(origin: String?): Int = when (origin?.uppercase(Locale.ROOT)) {
+        "LIVE_SNIFF" -> 0
+        "DIRECT" -> 1
+        "HEADLESS_SNIFF" -> 2
+        "IFRAME" -> 3
+        "SCRIPT" -> 4
+        "DECODED" -> 5
+        "EMBED" -> 8
+        else -> 6
+    }
+
+    fun unescapeWebPayload(raw: String): String {
+        if (raw.isEmpty()) return raw
+        return raw
+            .replace("\\/", "/")
+            .replace("\\u002F", "/")
+            .replace("\\u002f", "/")
+            .replace("\\u003A", ":")
+            .replace("\\u003a", ":")
+            .replace("\\u003F", "?")
+            .replace("\\u003f", "?")
+            .replace("\\u0026", "&")
+            .replace("\\u003D", "=")
+            .replace("\\u003d", "=")
+            .replace("&amp;", "&")
+    }
+
+    fun inferQualityFromUrl(url: String): String? {
+        val match = QUALITY_REGEX.find(url) ?: return null
+        val q = match.groupValues[1].uppercase(Locale.ROOT)
+        return if (q == "4K") "2160p" else q.lowercase(Locale.ROOT)
+    }
+
+    private fun extractSubtitles(document: Document, rawHtml: String, baseUrl: String): List<SubtitleTrack> {
+        val tracks = mutableListOf<SubtitleTrack>()
+        document.select("track[src]").forEach { track ->
+            val src = resolveMediaUrl(baseUrl, track.attr("src")) ?: return@forEach
+            tracks.add(
+                SubtitleTrack(
+                    url = src,
+                    language = track.attr("srclang").takeIf { it.isNotBlank() },
+                    label = track.attr("label").takeIf { it.isNotBlank() },
+                    mimeType = if (src.lowercase(Locale.ROOT).contains(".srt")) "application/x-subrip" else "text/vtt"
+                )
+            )
+        }
+        val unescaped = unescapeWebPayload(rawHtml)
+        SUBTITLE_URL_REGEX.findAll(unescaped).take(8).forEach { match ->
+            val url = sanitizeCandidateUrl(match.value) ?: return@forEach
+            tracks.add(
+                SubtitleTrack(
+                    url = url,
+                    label = url.substringBefore('?').substringAfterLast('/').take(24),
+                    mimeType = if (url.lowercase(Locale.ROOT).contains(".srt")) "application/x-subrip" else "text/vtt"
+                )
+            )
+        }
+        return tracks.distinctBy { it.url }
+    }
+
+    private fun resolveMediaUrl(baseUrl: String, candidate: String): String? {
+        val sanitized = sanitizeCandidateUrl(candidate) ?: return null
+        return DomainNormalizer.resolveRelativeUrl(baseUrl, sanitized)
+    }
+
+    private fun sanitizeCandidateUrl(raw: String): String? {
+        val cleaned = raw
+            .trim()
+            .trim('"', '\'', ',', ';', ')', ']', '}')
+            .replace("&amp;", "&")
+            .trim()
+        if (cleaned.length < 4) return null
+        if (cleaned.startsWith("javascript:", ignoreCase = true) ||
+            cleaned.startsWith("data:", ignoreCase = true) ||
+            cleaned.startsWith("blob:", ignoreCase = true) ||
+            cleaned.startsWith("mailto:", ignoreCase = true)
+        ) {
+            return null
+        }
+        return cleaned
+    }
+
+    private fun isBlockedEmbedUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        if (NON_MEDIA_EXTENSIONS.any { lower.substringBefore('?').endsWith(it) }) return true
+        return BLOCKED_EMBED_HOST_TOKENS.any { lower.contains(it) }
+    }
+
+    private fun looksLikeEmbedUrl(url: String): Boolean {
+        if (isBlockedEmbedUrl(url)) return false
+        val lower = url.lowercase(Locale.ROOT)
+        return PLAYER_EMBED_HINTS.any { lower.contains(it) }
+    }
+
+    private fun scoreEmbedUrl(url: String, isIframeTag: Boolean): Int {
+        var score = if (isIframeTag) 5 else 2
+        val lower = url.lowercase(Locale.ROOT)
+        if (PLAYER_EMBED_HINTS.any { lower.contains(it) }) score += 5
+        if (lower.contains("embed") || lower.contains("player")) score += 3
+        if (lower.contains("stream") || lower.contains("video")) score += 2
+        return score
+    }
+
+    private fun shortHost(url: String): String {
+        return try {
+            URI(url).host?.removePrefix("www.") ?: url.take(28)
+        } catch (_: Exception) {
+            url.take(28)
+        }
+    }
+
+    /**
+     * Pure Kotlin Base64 decoder (works identically on Android API 24+ and JVM unit tests).
+     */
+    internal fun decodeBase64Utf8(input: String): String? {
+        val normalized = input
+            .trim()
+            .replace('-', '+')
+            .replace('_', '/')
+            .let { str ->
+                val rem = str.length % 4
+                if (rem == 0) str else str + "=".repeat(4 - rem)
+            }
+        if (normalized.isEmpty()) return null
+
+        val out = ByteArray((normalized.length * 3) / 4)
+        var outIndex = 0
+        var i = 0
+        while (i < normalized.length) {
+            val c0 = base64Value(normalized[i])
+            val c1 = base64Value(normalized[i + 1])
+            val c2 = if (normalized[i + 2] == '=') -2 else base64Value(normalized[i + 2])
+            val c3 = if (normalized[i + 3] == '=') -2 else base64Value(normalized[i + 3])
+            if (c0 < 0 || c1 < 0 || c2 == -1 || c3 == -1) return null
+
+            val triple = (c0 shl 18) or (c1 shl 12) or ((if (c2 >= 0) c2 else 0) shl 6) or (if (c3 >= 0) c3 else 0)
+            out[outIndex++] = ((triple shr 16) and 0xFF).toByte()
+            if (c2 >= 0) out[outIndex++] = ((triple shr 8) and 0xFF).toByte()
+            if (c3 >= 0) out[outIndex++] = (triple and 0xFF).toByte()
+            i += 4
+        }
+
+        val text = String(out, 0, outIndex, Charsets.UTF_8)
+        // Reject binary garbage
+        val printableCount = text.count { it.code in 32..126 || it == '\n' || it == '\r' || it == '\t' }
+        return if (text.isNotEmpty() && printableCount.toDouble() / text.length >= 0.85) text else null
+    }
+
+    private fun base64Value(ch: Char): Int = when (ch) {
+        in 'A'..'Z' -> ch - 'A'
+        in 'a'..'z' -> ch - 'a' + 26
+        in '0'..'9' -> ch - '0' + 52
+        '+' -> 62
+        '/' -> 63
+        else -> -1
+    }
+}
