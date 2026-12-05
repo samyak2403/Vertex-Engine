@@ -1,0 +1,6 @@
+{
+  "name": "Vertex Engine",
+  "description": "Dynamic media provider discovery, inspection, and authorized stream playback engine for Android.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

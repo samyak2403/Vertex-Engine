@@ -1,0 +1,219 @@
+package com.vertex.providerengine.discovery
+
+import com.vertex.providerengine.models.ContentType
+import com.vertex.providerengine.models.CustomSelectorRules
+import com.vertex.providerengine.models.Episode
+import com.vertex.providerengine.models.MediaMetadata
+import com.vertex.providerengine.models.MediaStream
+import com.vertex.providerengine.models.StreamFormat
+import com.vertex.providerengine.network.DomainNormalizer
+import com.vertex.providerengine.network.HttpFetchResponse
+import com.vertex.providerengine.network.ResponseMediaKind
+import com.vertex.providerengine.parser.HtmlParser
+import com.vertex.providerengine.parser.JsonLdParser
+import com.vertex.providerengine.parser.JsonParser
+import com.vertex.providerengine.parser.M3uPlaylistParser
+import org.jsoup.nodes.Document
+import java.util.Locale
+
+data class ExtractedDetailBundle(
+    val metadata: MediaMetadata,
+    val episodes: List<Episode>,
+    val streams: List<MediaStream>
+)
+
+class MetadataExtractor {
+
+    fun extractFromResponse(
+        response: HttpFetchResponse,
+        customRules: CustomSelectorRules = CustomSelectorRules()
+    ): ExtractedDetailBundle? {
+        return when (response.mediaKind) {
+            ResponseMediaKind.JSON -> extractFromJson(response.body, response.finalUrl)
+            ResponseMediaKind.M3U_PLAYLIST, ResponseMediaKind.HLS_MANIFEST -> extractFromM3u(response.body, response.finalUrl)
+            ResponseMediaKind.DASH_MANIFEST -> extractFromDashManifest(response.finalUrl)
+            ResponseMediaKind.HTML, ResponseMediaKind.XML, ResponseMediaKind.TEXT -> {
+                // Also check if URL itself is a direct video/stream link
+                if (JsonLdParser.looksLikePlayableStream(response.finalUrl)) {
+                    extractFromDirectStreamUrl(response.finalUrl)
+                } else {
+                    extractFromHtml(response.body, response.finalUrl, customRules)
+                }
+            }
+            else -> null
+        }
+    }
+
+    fun extractFromM3u(rawM3u: String, url: String): ExtractedDetailBundle {
+        val parsed = M3uPlaylistParser.parse(rawM3u, url)
+        val firstPost = parsed.posts.firstOrNull()
+        val metadata = MediaMetadata(
+            title = firstPost?.title ?: url.substringAfterLast('/'),
+            description = firstPost?.description ?: "M3U / HLS Playlist (${parsed.streams.size} streams)",
+            poster = firstPost?.imageUrl,
+            backdrop = firstPost?.imageUrl,
+            contentType = if (parsed.isMasterHlsManifest) ContentType.VIDEO else ContentType.LIVE,
+            sourceUrl = url,
+            discoveredStreams = parsed.streams
+        )
+        return ExtractedDetailBundle(
+            metadata = metadata,
+            episodes = emptyList(),
+            streams = parsed.streams
+        )
+    }
+
+    fun extractFromDashManifest(url: String): ExtractedDetailBundle {
+        val stream = MediaStream(
+            id = "dash_${url.hashCode()}",
+            server = "DASH MPD Manifest",
+            url = url,
+            quality = "Adaptive",
+            format = StreamFormat.DASH
+        )
+        return ExtractedDetailBundle(
+            metadata = MediaMetadata(
+                title = url.substringBefore('?').substringAfterLast('/').ifBlank { "DASH Stream" },
+                description = "Direct MPEG-DASH (.mpd) adaptive stream manifest.",
+                contentType = ContentType.VIDEO,
+                sourceUrl = url,
+                discoveredStreams = listOf(stream)
+            ),
+            episodes = emptyList(),
+            streams = listOf(stream)
+        )
+    }
+
+    fun extractFromDirectStreamUrl(url: String): ExtractedDetailBundle {
+        val format = JsonLdParser.detectStreamFormat(url)
+        val stream = MediaStream(
+            id = "direct_${url.hashCode()}",
+            server = "Direct ${format.name} Media",
+            url = url,
+            format = format
+        )
+        return ExtractedDetailBundle(
+            metadata = MediaMetadata(
+                title = url.substringBefore('?').substringAfterLast('/').ifBlank { "Direct Media Stream" },
+                description = "Direct authorized ${format.name} stream.",
+                contentType = ContentType.VIDEO,
+                sourceUrl = url,
+                discoveredStreams = listOf(stream)
+            ),
+            episodes = emptyList(),
+            streams = listOf(stream)
+        )
+    }
+
+    fun extractFromJson(rawJson: String, url: String): ExtractedDetailBundle? {
+        val meta = JsonParser.extractMetadataFromJson(rawJson, url) ?: return null
+        val payload = JsonParser.parsePayload(rawJson, url)
+        val mergedStreams = (meta.discoveredStreams + payload.streams).distinctBy { it.url }
+        return ExtractedDetailBundle(
+            metadata = meta.copy(discoveredStreams = mergedStreams),
+            episodes = payload.episodes,
+            streams = mergedStreams
+        )
+    }
+
+    fun extractFromHtml(
+        html: String,
+        url: String,
+        customRules: CustomSelectorRules = CustomSelectorRules()
+    ): ExtractedDetailBundle? {
+        val bundle = HtmlParser.parse(html, url, customRules = customRules)
+        val ld = bundle.jsonLd.primaryMetadata
+        val og = bundle.openGraph
+        val doc = bundle.document
+
+        val title = ld?.title
+            ?: og.title
+            ?: doc.selectFirst("h1, [class*=title i]")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: doc.title().trim().takeIf { it.isNotEmpty() }
+            ?: return null
+
+        val description = ld?.description
+            ?: og.description
+            ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.takeIf { it.isNotEmpty() }
+            ?: doc.selectFirst("article p, main p, [class*=synopsis i], [class*=description i]")
+                ?.text()?.trim()?.takeIf { it.length >= 15 }
+
+        val poster = ld?.poster ?: og.image
+            ?: doc.selectFirst("article img, main img")?.let {
+                com.vertex.providerengine.parser.UniversalDomExtractor.extractImageFromElement(it, url)
+            }
+        val backdrop = ld?.backdrop ?: og.image ?: poster
+        val releaseDate = ld?.releaseDate ?: og.releaseDate
+        val releaseYear = ld?.releaseYear ?: releaseDate?.take(4)?.toIntOrNull()
+        val duration = ld?.duration ?: og.duration?.let { JsonLdParser.formatIsoDuration(it) }
+        val language = ld?.language ?: og.locale
+        val contentType = when {
+            ld != null && ld.contentType != ContentType.UNKNOWN -> ld.contentType
+            og.type?.lowercase(Locale.ROOT)?.contains("movie") == true -> ContentType.MOVIE
+            og.type?.lowercase(Locale.ROOT)?.contains("tv_show") == true -> ContentType.SERIES
+            og.type?.lowercase(Locale.ROOT)?.contains("episode") == true -> ContentType.EPISODE
+            og.type?.lowercase(Locale.ROOT)?.contains("video") == true -> ContentType.VIDEO
+            else -> ContentType.UNKNOWN
+        }
+
+        val htmlEpisodes = extractEpisodesFromHtmlLinks(doc, url)
+        val episodes = (bundle.jsonLd.episodes + htmlEpisodes).distinctBy { it.episodeUrl }
+        val streams = (bundle.extractedStreams + (ld?.discoveredStreams.orEmpty())).distinctBy { it.url }
+
+        val metadata = MediaMetadata(
+            title = title,
+            originalTitle = ld?.originalTitle,
+            description = description,
+            poster = poster,
+            backdrop = backdrop,
+            releaseDate = releaseDate,
+            releaseYear = releaseYear,
+            rating = ld?.rating,
+            genres = ld?.genres.orEmpty(),
+            cast = ld?.cast.orEmpty(),
+            director = ld?.director,
+            duration = duration,
+            language = language,
+            country = ld?.country,
+            contentType = contentType,
+            sourceUrl = url,
+            seasonUrls = ld?.seasonUrls.orEmpty(),
+            discoveredStreams = streams
+        )
+
+        return ExtractedDetailBundle(
+            metadata = metadata,
+            episodes = episodes,
+            streams = streams
+        )
+    }
+
+    private fun extractEpisodesFromHtmlLinks(document: Document, baseUrl: String): List<Episode> {
+        val episodes = mutableListOf<Episode>()
+        val episodePattern = Regex("""(?:episode|ep)[\s\-_#/:]*(\d{1,4})""", RegexOption.IGNORE_CASE)
+        val seasonPattern = Regex("""(?:season|s)[\s\-_]*(\d{1,2})""", RegexOption.IGNORE_CASE)
+
+        document.select("a[href]").forEach { anchor ->
+            val href = anchor.attr("href").trim()
+            val text = anchor.text().trim()
+            val combined = "$text $href"
+            val epMatch = episodePattern.find(combined) ?: return@forEach
+            val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, href) ?: return@forEach
+            val epNum = epMatch.groupValues[1].toIntOrNull()
+            val seasonNum = seasonPattern.find(combined)?.groupValues?.get(1)?.toIntOrNull()
+            val img = com.vertex.providerengine.parser.UniversalDomExtractor.extractImageFromElement(anchor, baseUrl)
+
+            episodes.add(
+                Episode(
+                    id = "ep_html_${resolved.hashCode()}",
+                    title = text.ifBlank { "Episode ${epNum ?: (episodes.size + 1)}" },
+                    episodeNumber = epNum,
+                    seasonNumber = seasonNum,
+                    thumbnail = img,
+                    episodeUrl = resolved
+                )
+            )
+        }
+        return episodes.distinctBy { it.episodeUrl }.take(100)
+    }
+}

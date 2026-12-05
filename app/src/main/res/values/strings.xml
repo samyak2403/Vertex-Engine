@@ -1,0 +1,25 @@
+<resources>
+    <string name="app_name">Vertex Engine</string>
+    <string name="dashboard_title">Vertex Engine</string>
+    <string name="dashboard_subtitle">Dynamic Media Provider Runtime</string>
+    <string name="add_provider_action">Add Website</string>
+    <string name="add_provider_title">Add Website Provider</string>
+    <string name="discovery_progress_title">Live Discovery</string>
+    <string name="provider_info_title">Provider Inspection</string>
+    <string name="discovered_sources_title">Discovered Sources</string>
+    <string name="content_catalog_title">Content Catalog</string>
+    <string name="search_title">Provider Search</string>
+    <string name="details_title">Media Details</string>
+    <string name="episodes_title">Seasons &amp; Episodes</string>
+    <string name="streams_title">Stream Inspector</string>
+    <string name="settings_title">Provider Settings</string>
+    <string name="empty_providers_title">No Providers Registered</string>
+    <string name="empty_providers_body">Enter any public website URL to inspect its metadata, feeds, sitemaps, structured JSON-LD, and authorized public media sources.</string>
+    <string name="nav_back">Navigate back</string>
+    <string name="nav_dashboard">Providers</string>
+    <string name="nav_add">Inspect URL</string>
+    <string name="nav_sources">Sources</string>
+    <string name="nav_catalog">Catalog</string>
+    <string name="nav_search">Search</string>
+    <string name="nav_settings">Settings</string>
+</resources>

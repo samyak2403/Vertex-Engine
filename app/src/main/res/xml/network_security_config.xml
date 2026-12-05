@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- HTTPS is strictly preferred and enforced in UrlValidator by default.
+         System trust anchors are used for TLS verification; cleartext traffic
+         is blocked by default unless explicitly permitted by domain or user override. -->
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+</network-security-config>
