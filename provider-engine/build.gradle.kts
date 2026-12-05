@@ -2,6 +2,7 @@ plugins {
   alias(libs.plugins.android.library)
   alias(libs.plugins.kotlin.serialization)
   alias(libs.plugins.google.devtools.ksp)
+  `maven-publish`
 }
 
 android {
@@ -21,6 +22,35 @@ android {
   testOptions {
     unitTests {
       isIncludeAndroidResources = true
+    }
+  }
+
+  publishing {
+    singleVariant("release") {
+      withSourcesJar()
+    }
+  }
+}
+
+afterEvaluate {
+  publishing {
+    publications {
+      register<MavenPublication>("release") {
+        from(components["release"])
+        groupId = System.getenv("GROUP")?.takeIf { it.isNotBlank() }
+          ?: project.findProperty("PUBLISH_GROUP")?.toString()?.takeIf { it.isNotBlank() }
+          ?: "com.github.vertex2029"
+        artifactId = "provider-engine"
+        version = System.getenv("VERSION")?.takeIf { it.isNotBlank() }
+          ?: project.findProperty("PUBLISH_VERSION")?.toString()?.takeIf { it.isNotBlank() }
+          ?: "1.0.0"
+
+        pom {
+          name.set("Vertex Provider Engine")
+          description.set("Reusable dynamic and universal website media provider engine for Android.")
+          url.set("https://github.com/vertex2029/vertex-providers")
+        }
+      }
     }
   }
 }

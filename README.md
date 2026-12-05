@@ -21,6 +21,47 @@ Vertex Engine never relies on hardcoded website URLs, fixed HTML selectors, or f
 
 ## Installation Instructions
 
+### Option A: Consume via JitPack (`https://docs.jitpack.io/`)
+
+1. Add the JitPack repository in your root `settings.gradle.kts`:
+
+```kotlin
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+        maven { url = uri("https://jitpack.io") }
+    }
+}
+```
+
+2. Add the `:provider-engine` dependency in your module's `build.gradle.kts` (replace `<User>`, `<Repo>`, and `<Tag>` with your GitHub coordinates and release tag, e.g. `v1.0.0`):
+
+```kotlin
+dependencies {
+    implementation("com.github.<User>.<Repo>:provider-engine:<Tag>")
+}
+```
+
+3. Ensure your `AndroidManifest.xml` declares `INTERNET` and `ACCESS_NETWORK_STATE`.
+
+### Publishing Your Own Release on JitPack
+
+This repository is pre-configured for JitPack Android library publishing:
+- Root `jitpack.yml` selects `openjdk21` and runs `./gradlew :provider-engine:publishReleasePublicationToMavenLocal`.
+- `provider-engine/build.gradle.kts` applies `maven-publish` and publishes the `release` AAR variant with a sources JAR (`withSourcesJar()`).
+
+To publish a release:
+1. Verify locally:
+   ```bash
+   gradle :provider-engine:publishReleasePublicationToMavenLocal
+   ```
+2. Push your repository to GitHub and create a Git tag or GitHub Release (for example `v1.0.0`).
+3. Visit `https://jitpack.io/#<User>/<Repo>` to trigger and inspect the build.
+
+### Option B: Local Gradle Module
+
 1. Add `:provider-engine` to your `settings.gradle.kts`:
 
 ```kotlin
