@@ -90,9 +90,11 @@ fun LiveWebViewStreamSniffer(
     onSelectSnifferUrl: (String) -> Unit,
     onStreamCaptured: (MediaStream) -> Unit,
     onPlayCapturedInMedia3: (MediaStream) -> Unit,
+    onSyncCookies: (url: String, cookieHeader: String?) -> Unit = { _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val latestOnStreamCaptured by rememberUpdatedState(onStreamCaptured)
+    val latestOnSyncCookies by rememberUpdatedState(onSyncCookies)
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val policy = remember(allowHttp) { NetworkSecurityPolicy(allowHttp = allowHttp) }
     val seenUrls = remember(targetUrl) { CopyOnWriteArraySet<String>() }
@@ -106,6 +108,13 @@ fun LiveWebViewStreamSniffer(
         while (true) {
             delay(2_200L)
             val wv = webViewRef ?: continue
+            try {
+                val cookie = CookieManager.getInstance().getCookie(currentLoadedUrl)
+                if (!cookie.isNullOrBlank()) {
+                    latestOnSyncCookies(currentLoadedUrl, cookie)
+                }
+            } catch (_: Exception) {
+            }
             wv.evaluateJavascript(LIVE_MEDIA_PROBE_JS) { raw ->
                 val decoded = decodeJsString(raw) ?: return@evaluateJavascript
                 try {
@@ -350,6 +359,23 @@ fun LiveWebViewStreamSniffer(
                                         }
                                     }
 
+                                    override fun onPageFinished(view: WebView?, url: String?) {
+                                        super.onPageFinished(view, url)
+                                        val finishedUrl = url?.takeIf { it.startsWith("http") } ?: currentLoadedUrl
+                                        if (finishedUrl.isNotBlank()) {
+                                            currentLoadedUrl = finishedUrl
+                                            try {
+                                                val cookie = CookieManager.getInstance().getCookie(finishedUrl)
+                                                if (!cookie.isNullOrBlank()) {
+                                                    mainHandler.post {
+                                                        latestOnSyncCookies(finishedUrl, cookie)
+                                                    }
+                                                }
+                                            } catch (_: Exception) {
+                                            }
+                                        }
+                                    }
+
                                     override fun shouldInterceptRequest(
                                         view: WebView?,
                                         request: WebResourceRequest?
@@ -501,16 +527,67 @@ private val LIVE_MEDIA_PROBE_JS = """
     (function() {
       try {
         var found = [];
-        document.querySelectorAll('video, audio, source').forEach(function(el) {
-          var u = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file');
-          if (u && u.indexOf('blob:') !== 0) found.push(u);
-        });
+        var seen = {};
+        function addUrl(u) {
+          if (!u || typeof u !== 'string') return;
+          var t = u.trim();
+          if (!t || t.indexOf('blob:') === 0 || t.indexOf('data:') === 0) return;
+          if (!seen[t]) { seen[t] = 1; found.push(t); }
+        }
+        function scanRoot(root, depth) {
+          if (!root || depth > 3) return;
+          try {
+            root.querySelectorAll('video, audio, source').forEach(function(el) {
+              addUrl(el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file') || el.getAttribute('data-hls'));
+            });
+            root.querySelectorAll('iframe').forEach(function(fr) {
+              try {
+                if (fr.contentDocument) scanRoot(fr.contentDocument, depth + 1);
+              } catch (xErr) {}
+            });
+            var allEls = root.querySelectorAll('*');
+            for (var i = 0; i < allEls.length && i < 500; i++) {
+              if (allEls[i].shadowRoot) scanRoot(allEls[i].shadowRoot, depth + 1);
+            }
+          } catch (sErr) {}
+        }
+        scanRoot(document, 0);
+        try {
+          if (typeof window.jwplayer === 'function') {
+            var jw = window.jwplayer();
+            if (jw && typeof jw.getPlaylist === 'function') {
+              (jw.getPlaylist() || []).forEach(function(item) {
+                addUrl(item.file);
+                (item.sources || []).forEach(function(s) { addUrl(s.file || s.src); });
+              });
+            }
+          }
+        } catch (jwErr) {}
+        try {
+          if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
+            (window.videojs.getAllPlayers() || []).forEach(function(pl) {
+              if (typeof pl.currentSrc === 'function') addUrl(pl.currentSrc());
+              if (typeof pl.currentSources === 'function') {
+                (pl.currentSources() || []).forEach(function(s) { addUrl(s.src); });
+              }
+            });
+          }
+        } catch (vjsErr) {}
+        try {
+          if (window.player) {
+            if (typeof window.player.source === 'string') addUrl(window.player.source);
+            if (window.player.source && window.player.source.sources) {
+              window.player.source.sources.forEach(function(s) { addUrl(s.src || s.file); });
+            }
+            if (typeof window.player.currentSrc === 'function') addUrl(window.player.currentSrc());
+          }
+        } catch (pErr) {}
         if (window.performance && performance.getEntriesByType) {
           performance.getEntriesByType('resource').forEach(function(e) {
-            if (e && e.name) found.push(e.name);
+            if (e && e.name) addUrl(e.name);
           });
         }
-        return JSON.stringify(found.slice(0, 60));
+        return JSON.stringify(found.slice(0, 80));
       } catch (err) {
         return '[]';
       }

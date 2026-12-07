@@ -68,9 +68,14 @@ object DeepStreamExtractor {
     private val PLAYER_EMBED_HINTS = listOf(
         "embed", "player", "stream", "video", "watch", "iframe", "hls", "play",
         "/e/", "/v/", "/f/", "/d/", "/w/", "vimeo", "dailymotion", "youtube.com/embed",
-        "youtube-nocookie.com/embed", "twitch.tv", "jwplayer", "vid", "filemoon",
+        "youtube-nocookie.com/embed", "twitch.tv", "jwplayer", "jwplatform", "vid", "filemoon",
         "streamtape", "dood", "voe", "mp4upload", "mixdrop", "sibnet", "ok.ru/videoembed",
-        "vk.com/video_ext", "rumble.com/embed", "odysee.com", "bitchute.com/embed"
+        "vk.com/video_ext", "rumble.com/embed", "odysee.com", "bitchute.com/embed",
+        "streamwish", "vidhide", "filelions", "lulustream", "vidoza", "upstream",
+        "vidcloud", "megacloud", "rabbitstream", "vidplay", "mycloud", "embtaku",
+        "gogoplay", "kwik", "yourupload", "pixeldrain", "gofile", "b-cdn.net",
+        "videodelivery.net", "stream.mux.com", "cloudflarestream", "mediadelivery.net",
+        "vidsrc", "embed.su"
     )
 
     private val ABSOLUTE_STREAM_REGEX = Regex(
@@ -124,6 +129,23 @@ object DeepStreamExtractor {
 
     private val QUALITY_REGEX = Regex(
         """(?:^|[^a-z0-9])(2160p|4k|1440p|1080p|720p|480p|360p|240p)(?:[^a-z0-9]|$)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val FROM_CHAR_CODE_REGEX = Regex(
+        """String\.fromCharCode\s*\(\s*([0-9,\s]{12,4000})\s*\)""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val JSON_SOURCE_OBJECT_REGEX = Regex("""\{[^{}]{10,450}\}""")
+
+    private val SOURCE_URL_FIELD_REGEX = Regex(
+        """["']?(?:file|src|source|url|streamUrl|hls)["']?\s*:\s*["']([^"'\s<>]{5,1200})["']""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SOURCE_QUALITY_FIELD_REGEX = Regex(
+        """["']?(?:label|quality|res|resolution|size)["']?\s*:\s*["']?([0-9]{3,4}p?|4K|UHD|FHD|HD|SD|Auto)["']?""",
         RegexOption.IGNORE_CASE
     )
 
@@ -310,17 +332,51 @@ object DeepStreamExtractor {
             }
         }
 
-        // 4. Unescaped HTML, hex-decoded & Dean Edwards packed-JS script payload scan
+        // 4. Unescaped HTML, hex-decoded, String.fromCharCode & Dean Edwards packed-JS script payload scan
         val unpackedScripts = PackedJsUnpacker.unpackAll(rawHtml)
+        val charCodePayloads = decodeFromCharCodePayloads(rawHtml)
         val combinedPayload = buildString {
             append(rawHtml)
             if (unpackedScripts.isNotEmpty()) {
                 append('\n')
                 unpackedScripts.forEach { append(it).append('\n') }
             }
+            if (charCodePayloads.isNotEmpty()) {
+                append('\n')
+                charCodePayloads.forEach { append(it).append('\n') }
+            }
         }
         val unescaped = unescapeWebPayload(PackedJsUnpacker.decodeHexEscapes(combinedPayload))
         var scriptMatchesCount = 0
+
+        // 4a. Paired JSON player source objects (preserves explicit 1080p/720p/480p quality labels in JWPlayer/Video.js/Plyr configs)
+        JSON_SOURCE_OBJECT_REGEX.findAll(unescaped).take(120).forEachIndexed { idx, objMatch ->
+            val objText = objMatch.value
+            val urlMatch = SOURCE_URL_FIELD_REGEX.find(objText) ?: return@forEachIndexed
+            val rawCandidate = urlMatch.groupValues.getOrNull(1)?.trim().orEmpty()
+            val resolved = resolveMediaUrl(baseUrl, rawCandidate) ?: return@forEachIndexed
+            val format = classifyStreamFormat(resolved)
+            if (isPlayableDirectFormat(format)) {
+                val explicitQuality = SOURCE_QUALITY_FIELD_REGEX.find(objText)
+                    ?.groupValues?.getOrNull(1)?.trim()
+                    ?.let { normalizeQualityLabel(it) }
+                if (explicitQuality != null) {
+                    scriptMatchesCount++
+                    streams.add(
+                        MediaStream(
+                            id = "json_src_${resolved.hashCode()}_$idx",
+                            server = "Player Config ${format.name}",
+                            url = resolved,
+                            quality = explicitQuality,
+                            format = format,
+                            headers = defaultHeaders,
+                            subtitles = subtitles,
+                            sourceOrigin = originTag
+                        )
+                    )
+                }
+            }
+        }
 
         ABSOLUTE_STREAM_REGEX.findAll(unescaped).take(24).forEachIndexed { idx, match ->
             val resolved = sanitizeCandidateUrl(match.value) ?: return@forEachIndexed
@@ -673,6 +729,35 @@ object DeepStreamExtractor {
         val match = QUALITY_REGEX.find(url) ?: return null
         val q = match.groupValues[1].uppercase(Locale.ROOT)
         return if (q == "4K") "2160p" else q.lowercase(Locale.ROOT)
+    }
+
+    internal fun decodeFromCharCodePayloads(raw: String): List<String> {
+        if (!raw.contains("fromCharCode", ignoreCase = true)) return emptyList()
+        val decoded = mutableListOf<String>()
+        FROM_CHAR_CODE_REGEX.findAll(raw).take(12).forEach { match ->
+            val codes = match.groupValues.getOrNull(1).orEmpty()
+                .split(',')
+                .mapNotNull { it.trim().toIntOrNull() }
+            if (codes.size >= 8 && codes.all { it in 9..126 }) {
+                val text = buildString(codes.size) {
+                    codes.forEach { append(it.toChar()) }
+                }
+                if (text.isNotBlank()) {
+                    decoded.add(text)
+                }
+            }
+        }
+        return decoded
+    }
+
+    private fun normalizeQualityLabel(raw: String): String {
+        val trimmed = raw.trim()
+        return when {
+            trimmed.equals("4K", ignoreCase = true) || trimmed.equals("UHD", ignoreCase = true) -> "2160p"
+            trimmed.equals("FHD", ignoreCase = true) -> "1080p"
+            trimmed.all { it.isDigit() } && trimmed.toIntOrNull() in 144..4320 -> "${trimmed}p"
+            else -> trimmed
+        }
     }
 
     private fun extractSubtitles(document: Document, rawHtml: String, baseUrl: String): List<SubtitleTrack> {

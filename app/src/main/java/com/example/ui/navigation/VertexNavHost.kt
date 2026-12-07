@@ -451,7 +451,8 @@ fun VertexEngineApp(
                         onSelectSnifferUrl = detailViewModel::selectSnifferUrl,
                         onLiveStreamCaptured = detailViewModel::onLiveStreamCaptured,
                         onPlayCapturedInMedia3 = detailViewModel::playCapturedInMedia3,
-                        onRetryDeepScan = detailViewModel::retryDeepStreamScan
+                        onRetryDeepScan = detailViewModel::retryDeepStreamScan,
+                        onSyncCookies = detailViewModel::syncLiveBrowserCookies
                     )
                 }
 

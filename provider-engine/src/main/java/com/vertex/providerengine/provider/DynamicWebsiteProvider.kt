@@ -134,19 +134,62 @@ class DynamicWebsiteProvider(
 
     private suspend fun fetchWithWebViewFallback(
         url: String,
-        useCache: Boolean = true
+        useCache: Boolean = true,
+        redirectDepth: Int = 0
     ): ProviderResult<com.vertex.providerengine.network.HttpFetchResponse> {
         val resolvedUrl = rewriteForActiveOrigin(url)
         val policy = buildSecurityPolicy(requireSameOrigin = false)
-        val res = requestManager.get(
+        var res = requestManager.get(
             url = resolvedUrl,
             policy = policy,
             customHeaders = effectiveHeaders(),
             useCache = useCache
         )
 
+        // If blocked with 403/406 on the primary UA profile, retry once with the alternate Desktop/Mobile Chrome UA
+        if ((!res.success || res.data == null) && res.error?.httpStatus in setOf(403, 406)) {
+            val altProfile = if (config.userAgentProfile == com.vertex.providerengine.models.UserAgentProfile.DESKTOP_CHROME) {
+                com.vertex.providerengine.models.UserAgentProfile.ANDROID_CHROME
+            } else {
+                com.vertex.providerengine.models.UserAgentProfile.DESKTOP_CHROME
+            }
+            val altHeaders = effectiveHeaders().toMutableMap().apply {
+                put("User-Agent", altProfile.headerValue)
+                put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+            }
+            val altRes = requestManager.get(
+                url = resolvedUrl,
+                policy = policy,
+                customHeaders = altHeaders,
+                useCache = false
+            )
+            if (altRes.success && altRes.data != null) {
+                res = altRes.copy(
+                    warnings = (altRes.warnings + "Recovered automatically using alternate browser User-Agent.").distinct()
+                )
+            }
+        }
+
         if (res.success && res.data != null) {
             recordRedirectedOriginIfApplicable(resolvedUrl, res.data.finalUrl)
+
+            // Follow HTML <meta http-equiv="refresh"> or lightweight JS window.location redirects (max 2 hops)
+            if (redirectDepth < 2 && res.data.mediaKind == ResponseMediaKind.HTML) {
+                val htmlRedirectTarget = RequestManager.extractHtmlRedirectTarget(res.data.body, res.data.finalUrl)
+                if (htmlRedirectTarget != null &&
+                    !htmlRedirectTarget.equals(res.data.finalUrl, ignoreCase = true)
+                ) {
+                    val hopped = fetchWithWebViewFallback(
+                        url = htmlRedirectTarget,
+                        useCache = useCache,
+                        redirectDepth = redirectDepth + 1
+                    )
+                    if (hopped.success && hopped.data != null) {
+                        recordRedirectedOriginIfApplicable(resolvedUrl, hopped.data.finalUrl)
+                        return hopped
+                    }
+                }
+            }
         }
 
         val needsFallback = (

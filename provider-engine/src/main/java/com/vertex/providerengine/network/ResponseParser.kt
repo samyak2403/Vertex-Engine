@@ -81,6 +81,32 @@ object ResponseParser {
                 else ResponseMediaKind.TEXT
             }
 
+            normalizedType == "application/javascript" || normalizedType == "application/x-javascript" -> {
+                ResponseMediaKind.TEXT
+            }
+
+            normalizedType == "application/octet-stream" || normalizedType == "binary/octet-stream" -> {
+                when {
+                    lowerUrl.endsWith(".m3u8") ||
+                        (trimmedSample.startsWith("#EXTM3U") && (trimmedSample.contains("#EXT-X-TARGETDURATION") || trimmedSample.contains("#EXT-X-STREAM-INF"))) ->
+                        ResponseMediaKind.HLS_MANIFEST
+                    lowerUrl.endsWith(".m3u") || trimmedSample.startsWith("#EXTM3U") ->
+                        ResponseMediaKind.M3U_PLAYLIST
+                    lowerUrl.endsWith(".mpd") || trimmedSample.contains("<MPD ") ->
+                        ResponseMediaKind.DASH_MANIFEST
+                    lowerUrl.endsWith(".json") || trimmedSample.startsWith("{") || trimmedSample.startsWith("[") ->
+                        ResponseMediaKind.JSON
+                    lowerUrl.endsWith(".xml") || lowerUrl.endsWith(".rss") || lowerUrl.endsWith(".atom") ||
+                        trimmedSample.startsWith("<?xml") || trimmedSample.startsWith("<rss") || trimmedSample.startsWith("<feed") ->
+                        ResponseMediaKind.XML
+                    lowerUrl.endsWith(".html") || lowerUrl.endsWith(".htm") ||
+                        trimmedSample.startsWith("<!doctype", ignoreCase = true) ||
+                        trimmedSample.startsWith("<html", ignoreCase = true) ->
+                        ResponseMediaKind.HTML
+                    else -> ResponseMediaKind.UNSUPPORTED
+                }
+            }
+
             normalizedType.isEmpty() -> {
                 when {
                     lowerUrl.endsWith(".json") -> ResponseMediaKind.JSON
@@ -91,6 +117,59 @@ object ResponseParser {
             }
 
             else -> ResponseMediaKind.UNSUPPORTED
+        }
+    }
+
+    fun isSniffableOctetStream(contentType: String?): Boolean {
+        val normalized = contentType
+            ?.substringBefore(';')
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            .orEmpty()
+        return normalized == "application/octet-stream" || normalized == "binary/octet-stream"
+    }
+
+    fun decodeBody(bytes: ByteArray, contentType: String?): String {
+        val headerCharset = extractCharsetFromHeader(contentType)
+        if (headerCharset != null) {
+            return String(bytes, headerCharset)
+        }
+        // Inspect first 2 KB as ASCII/ISO-8859-1 for <meta charset="..."> or xml encoding="..."
+        val headSample = String(bytes, 0, minOf(bytes.size, 2048), Charsets.ISO_8859_1)
+        val metaCharset = extractCharsetFromMarkup(headSample)
+        if (metaCharset != null) {
+            return String(bytes, metaCharset)
+        }
+        return String(bytes, Charsets.UTF_8)
+    }
+
+    private fun extractCharsetFromHeader(contentType: String?): java.nio.charset.Charset? {
+        if (contentType.isNullOrBlank()) return null
+        val match = Regex("""charset\s*=\s*["']?([A-Za-z0-9._-]+)["']?""", RegexOption.IGNORE_CASE)
+            .find(contentType) ?: return null
+        return resolveCharsetOrNull(match.groupValues[1])
+    }
+
+    private fun extractCharsetFromMarkup(headSample: String): java.nio.charset.Charset? {
+        val metaMatch = Regex(
+            """<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9._-]+)""",
+            RegexOption.IGNORE_CASE
+        ).find(headSample)
+            ?: Regex(
+                """<\?xml[^>]+encoding\s*=\s*["']([A-Za-z0-9._-]+)["']""",
+                RegexOption.IGNORE_CASE
+            ).find(headSample)
+            ?: return null
+        return resolveCharsetOrNull(metaMatch.groupValues[1])
+    }
+
+    private fun resolveCharsetOrNull(rawName: String): java.nio.charset.Charset? {
+        val cleaned = rawName.trim().lowercase(Locale.ROOT)
+        if (cleaned.isEmpty() || cleaned == "utf-8" || cleaned == "utf8") return Charsets.UTF_8
+        return try {
+            java.nio.charset.Charset.forName(cleaned)
+        } catch (_: Exception) {
+            null
         }
     }
 

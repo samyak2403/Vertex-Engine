@@ -75,7 +75,7 @@ class AndroidSandboxedWebViewRenderer(
             return@withContext null
         }
 
-        val normalizedPageUrl = initialCheck.normalized.normalizedUrl
+        val normalizedPageUrl = initialCheck.normalized.requestUrl
         val observedJsonUrls = CopyOnWriteArraySet<String>()
         val observedMediaMap = ConcurrentHashMap<String, ObservedMediaRequest>()
         val discoveredEmbeds = CopyOnWriteArraySet<String>()
@@ -206,6 +206,10 @@ class AndroidSandboxedWebViewRenderer(
             val maxWaitSteps = 8
             for (step in 0 until maxWaitSteps) {
                 delay(500L)
+                if (step == 1) {
+                    // Trigger IntersectionObserver / lazy-loaded SPA cards & embeds
+                    webView.evaluateJavascript("(function(){try{window.scrollTo(0, 600);}catch(e){}})()", null)
+                }
                 if (observedMediaMap.isNotEmpty() && step >= 2) break
                 if (step >= 2) {
                     val sample = withTimeoutOrNull(1_500L) {
@@ -376,20 +380,82 @@ class AndroidSandboxedWebViewRenderer(
               try {
                 var media = [];
                 var iframes = [];
-                document.querySelectorAll('video, audio, source').forEach(function(el) {
-                  var u = el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file');
-                  if (u && u.indexOf('blob:') !== 0) media.push(u);
-                });
-                document.querySelectorAll('iframe, embed').forEach(function(el) {
-                  var s = el.src || el.getAttribute('data-src') || el.getAttribute('data-embed');
-                  if (s && s.indexOf('about:') !== 0 && s.indexOf('javascript:') !== 0) iframes.push(s);
-                });
+                var seen = {};
+                function addMedia(u) {
+                  if (!u || typeof u !== 'string') return;
+                  var t = u.trim();
+                  if (!t || t.indexOf('blob:') === 0 || t.indexOf('data:') === 0) return;
+                  if (!seen[t]) { seen[t] = 1; media.push(t); }
+                }
+                function addIframe(s) {
+                  if (!s || typeof s !== 'string') return;
+                  var t = s.trim();
+                  if (!t || t.indexOf('about:') === 0 || t.indexOf('javascript:') === 0) return;
+                  if (!seen['if:' + t]) { seen['if:' + t] = 1; iframes.push(t); }
+                }
+                function scanRoot(root, depth) {
+                  if (!root || depth > 3) return;
+                  try {
+                    root.querySelectorAll('video, audio, source').forEach(function(el) {
+                      addMedia(el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file') || el.getAttribute('data-hls'));
+                    });
+                    root.querySelectorAll('iframe, embed').forEach(function(el) {
+                      addIframe(el.src || el.getAttribute('data-src') || el.getAttribute('data-embed') || el.getAttribute('data-lazy-src'));
+                      try {
+                        if (el.tagName === 'IFRAME' && el.contentDocument) {
+                          scanRoot(el.contentDocument, depth + 1);
+                        }
+                      } catch (crossOriginErr) {}
+                    });
+                    var allEls = root.querySelectorAll('*');
+                    for (var i = 0; i < allEls.length && i < 600; i++) {
+                      if (allEls[i].shadowRoot) {
+                        scanRoot(allEls[i].shadowRoot, depth + 1);
+                      }
+                    }
+                  } catch (scanErr) {}
+                }
+                scanRoot(document, 0);
+                try {
+                  if (typeof window.jwplayer === 'function') {
+                    var jw = window.jwplayer();
+                    if (jw && typeof jw.getPlaylist === 'function') {
+                      var pl = jw.getPlaylist() || [];
+                      for (var p = 0; p < pl.length; p++) {
+                        addMedia(pl[p].file);
+                        var srcs = pl[p].sources || [];
+                        for (var s = 0; s < srcs.length; s++) addMedia(srcs[s].file || srcs[s].src);
+                      }
+                    }
+                  }
+                } catch (jwErr) {}
+                try {
+                  if (window.videojs && typeof window.videojs.getAllPlayers === 'function') {
+                    var vjsPlayers = window.videojs.getAllPlayers() || [];
+                    for (var v = 0; v < vjsPlayers.length; v++) {
+                      if (typeof vjsPlayers[v].currentSrc === 'function') addMedia(vjsPlayers[v].currentSrc());
+                      if (typeof vjsPlayers[v].currentSources === 'function') {
+                        var vs = vjsPlayers[v].currentSources() || [];
+                        for (var k = 0; k < vs.length; k++) addMedia(vs[k].src);
+                      }
+                    }
+                  }
+                } catch (vjsErr) {}
+                try {
+                  if (window.player) {
+                    if (typeof window.player.source === 'string') addMedia(window.player.source);
+                    if (window.player.source && window.player.source.sources) {
+                      window.player.source.sources.forEach(function(it) { addMedia(it.src || it.file); });
+                    }
+                    if (typeof window.player.currentSrc === 'function') addMedia(window.player.currentSrc());
+                  }
+                } catch (plyrErr) {}
                 if (window.performance && performance.getEntriesByType) {
                   performance.getEntriesByType('resource').forEach(function(e) {
-                    if (e && e.name) media.push(e.name);
+                    if (e && e.name) addMedia(e.name);
                   });
                 }
-                return JSON.stringify({ mediaUrls: media.slice(0, 80), iframes: iframes.slice(0, 15) });
+                return JSON.stringify({ mediaUrls: media.slice(0, 100), iframes: iframes.slice(0, 20) });
               } catch (err) {
                 return JSON.stringify({ mediaUrls: [], iframes: [] });
               }

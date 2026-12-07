@@ -313,6 +313,10 @@ class MediaDetailViewModel(
         }
     }
 
+    fun syncLiveBrowserCookies(url: String, cookieHeader: String?) {
+        repository.syncWebViewCookies(url, cookieHeader)
+    }
+
     fun selectStream(stream: MediaStream) {
         if (stream.format == StreamFormat.EMBED) {
             _uiState.update {

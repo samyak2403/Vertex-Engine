@@ -103,7 +103,8 @@ fun StreamInfoScreen(
     onSelectSnifferUrl: (String) -> Unit,
     onLiveStreamCaptured: (MediaStream) -> Unit,
     onPlayCapturedInMedia3: (MediaStream) -> Unit,
-    onRetryDeepScan: () -> Unit
+    onRetryDeepScan: () -> Unit,
+    onSyncCookies: (String, String?) -> Unit = { _, _ -> }
 ) {
     val selected = uiState.selectedStream
     val embedOptions = remember(uiState.streams) {
@@ -202,7 +203,8 @@ fun StreamInfoScreen(
                                     lastCapturedStream = uiState.lastCapturedStream,
                                     onSelectSnifferUrl = onSelectSnifferUrl,
                                     onStreamCaptured = onLiveStreamCaptured,
-                                    onPlayCapturedInMedia3 = onPlayCapturedInMedia3
+                                    onPlayCapturedInMedia3 = onPlayCapturedInMedia3,
+                                    onSyncCookies = onSyncCookies
                                 )
                             }
                         } else if (selected != null && DeepStreamExtractor.isPlayableDirectFormat(selected.format)) {

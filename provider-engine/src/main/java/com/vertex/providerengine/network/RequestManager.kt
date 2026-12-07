@@ -60,6 +60,45 @@ class RequestManager(
         fun isRecoverableHttpBlock(httpStatus: Int?): Boolean {
             return httpStatus in setOf(401, 403, 406, 429, 503, 520, 521, 522, 525)
         }
+
+        private val META_REFRESH_REGEX = Regex(
+            """<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*([^"';\s>]+)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        private val JS_LOCATION_REDIRECT_REGEX = Regex(
+            """(?:window\.|top\.|self\.)?location(?:\.href)?\s*=\s*["']([^"'\s<>]{4,800})["']|(?:window\.|top\.|self\.)?location\.(?:replace|assign)\s*\(\s*["']([^"'\s<>]{4,800})["']\s*\)""",
+            RegexOption.IGNORE_CASE
+        )
+
+        /**
+         * Detects HTML `<meta http-equiv="refresh">` or short-page JS `window.location` redirects
+         * frequently used by streaming mirrors and domain-hopping sites.
+         */
+        fun extractHtmlRedirectTarget(html: String, baseUrl: String): String? {
+            if (html.isBlank()) return null
+            val head = html.take(6_000)
+            val metaRaw = META_REFRESH_REGEX.find(head)?.groupValues?.getOrNull(1)?.trim()
+            if (!metaRaw.isNullOrBlank()) {
+                val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, metaRaw.trim('\'', '"'))
+                if (resolved != null && !resolved.equals(baseUrl, ignoreCase = true)) {
+                    return resolved
+                }
+            }
+            // Only treat JS location assignment as a page redirect when the page is a lightweight stub (< 8 KB)
+            if (html.length <= 8_192 && !head.contains("<article", ignoreCase = true) && !head.contains("<video", ignoreCase = true)) {
+                val jsMatch = JS_LOCATION_REDIRECT_REGEX.find(head)
+                val jsRaw = jsMatch?.groupValues?.getOrNull(1)?.takeIf { it.isNotBlank() }
+                    ?: jsMatch?.groupValues?.getOrNull(2)?.takeIf { it.isNotBlank() }
+                if (!jsRaw.isNullOrBlank()) {
+                    val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, jsRaw.trim())
+                    if (resolved != null && !resolved.equals(baseUrl, ignoreCase = true)) {
+                        return resolved
+                    }
+                }
+            }
+            return null
+        }
     }
 
     fun syncWebViewCookies(pageUrl: String, cookieHeader: String?) {
@@ -275,7 +314,10 @@ class RequestManager(
             )
         }
 
-        if (initialKind == ResponseMediaKind.UNSUPPORTED) {
+        val sniffableOctet = initialKind == ResponseMediaKind.UNSUPPORTED &&
+            ResponseParser.isSniffableOctetStream(contentType)
+
+        if (initialKind == ResponseMediaKind.UNSUPPORTED && !sniffableOctet) {
             return ProviderResult.failure(
                 code = ErrorCode.UNSUPPORTED_CONTENT_TYPE,
                 message = "Blocked unsupported or binary content type: ${contentType ?: "unknown"}.",
@@ -286,7 +328,11 @@ class RequestManager(
             )
         }
 
-        val maxBytes = minOf(policy.maxResponseBytes, ResponseParser.maxBytesFor(initialKind, policy))
+        val maxBytes = if (sniffableOctet) {
+            minOf(policy.maxResponseBytes, 2_097_152L)
+        } else {
+            minOf(policy.maxResponseBytes, ResponseParser.maxBytesFor(initialKind, policy))
+        }
         val contentLength = response.header("Content-Length")?.toLongOrNull()
         if (contentLength != null && contentLength > maxBytes) {
             return ProviderResult.failure(
@@ -340,14 +386,26 @@ class RequestManager(
             }
         }
 
-        val bodyText = output.toString(Charsets.UTF_8.name())
+        val rawBytes = output.toByteArray()
+        val bodyText = ResponseParser.decodeBody(rawBytes, contentType)
         val refinedKind = ResponseParser.classifyContentType(contentType, finalUrl, bodyText.take(512))
+        val effectiveKind = if (refinedKind != ResponseMediaKind.UNSUPPORTED) refinedKind else initialKind
+        if (effectiveKind == ResponseMediaKind.UNSUPPORTED) {
+            return ProviderResult.failure(
+                code = ErrorCode.UNSUPPORTED_CONTENT_TYPE,
+                message = "Blocked unsupported or binary content type: ${contentType ?: "unknown"}.",
+                source = finalUrl,
+                httpStatus = statusCode,
+                url = finalUrl,
+                recoverable = false
+            )
+        }
         return ProviderResult.ok(
             data = HttpFetchResponse(
                 finalUrl = finalUrl,
                 statusCode = statusCode,
                 contentType = contentType,
-                mediaKind = if (refinedKind != ResponseMediaKind.UNSUPPORTED) refinedKind else initialKind,
+                mediaKind = effectiveKind,
                 body = bodyText,
                 headers = headerMap,
                 redirectChain = redirects,

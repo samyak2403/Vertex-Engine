@@ -235,4 +235,8 @@ class ProviderRepository(
     }
 
     fun okHttpClient() = engine.httpClient
+
+    fun syncWebViewCookies(url: String, cookieHeader: String?) {
+        engine.requestManager.syncWebViewCookies(url, cookieHeader)
+    }
 }

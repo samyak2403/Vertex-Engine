@@ -4,6 +4,7 @@ import com.vertex.providerengine.models.ContentType
 import com.vertex.providerengine.models.CustomSelectorRules
 import com.vertex.providerengine.models.MediaPost
 import com.vertex.providerengine.network.DomainNormalizer
+import org.jsoup.Jsoup
 import org.jsoup.nodes.Document
 import org.jsoup.nodes.Element
 import java.util.Locale
@@ -54,6 +55,11 @@ object UniversalDomExtractor {
     )
 
     private val CSS_BG_URL_REGEX = Regex("""url\(['"]?([^'")]+)['"]?\)""", RegexOption.IGNORE_CASE)
+
+    private val ONCLICK_URL_REGEX = Regex(
+        """(?:location\.href|window\.location(?:\.href)?|location\.assign|location\.replace|window\.open)\s*(?:=|\()\s*['"]([^'"]{2,500})['"]""",
+        RegexOption.IGNORE_CASE
+    )
 
     fun extract(
         document: Document,
@@ -125,7 +131,7 @@ object UniversalDomExtractor {
         // 3. Scan visual media cards across streaming/CMS layouts (excluding header/nav/footer chrome)
         val visualCards = document.select(
             "article, [class~=(?i)(card|item|movie|film|video|show|series|anime|drama|poster|thumb|episode|channel|post|media|categor|genre)], " +
-                "[class~=(?i)grid] > *, .swiper-slide, .owl-item, a[href]:has(img)"
+                "[class~=(?i)grid] > *, .swiper-slide, .owl-item, a[href]:has(img), [data-href], [data-url], [data-link]"
         )
         visualCards.forEachIndexed { idx, el ->
             if (isInsideChromeOrNav(el)) return@forEachIndexed
@@ -249,13 +255,23 @@ object UniversalDomExtractor {
         baseHost: String,
         index: Int
     ): MediaPost? {
-        val anchor = if (element.tagName().equals("a", ignoreCase = true) && element.hasAttr("href")) {
+        val directAnchor = if (element.tagName().equals("a", ignoreCase = true) && element.hasAttr("href")) {
             element
         } else {
-            element.selectFirst("a[href]") ?: return null
+            element.selectFirst("a[href]")
         }
 
-        val rawHref = anchor.attr("href").trim()
+        val linkElement: Element
+        val rawHref: String
+        if (directAnchor != null) {
+            linkElement = directAnchor
+            rawHref = directAnchor.attr("href").trim()
+        } else {
+            val spaLink = extractSpaLinkFromElement(element) ?: return null
+            linkElement = spaLink.first
+            rawHref = spaLink.second
+        }
+
         if (rawHref.isEmpty() || rawHref == "#" || rawHref.startsWith("javascript:", ignoreCase = true)) {
             return null
         }
@@ -276,14 +292,14 @@ object UniversalDomExtractor {
         val imageUrl = extractImageFromElement(element, baseUrl)
         val headingText = element.selectFirst("h1, h2, h3, h4, h5, [class~=(?i)(title|name)], [itemprop=name]")
             ?.text()?.trim()?.takeIf { it.length in 2..150 }
-        val anchorTitle = anchor.attr("title").trim().takeIf { it.length in 2..150 }
-            ?: anchor.attr("data-title").trim().takeIf { it.length in 2..150 }
-            ?: anchor.attr("aria-label").trim().takeIf { it.length in 2..150 }
+        val anchorTitle = linkElement.attr("title").trim().takeIf { it.length in 2..150 }
+            ?: linkElement.attr("data-title").trim().takeIf { it.length in 2..150 }
+            ?: linkElement.attr("aria-label").trim().takeIf { it.length in 2..150 }
         val imgAlt = element.selectFirst("img[alt], img[title]")?.let { img ->
             img.attr("alt").trim().takeIf { it.length in 2..150 }
                 ?: img.attr("title").trim().takeIf { it.length in 2..150 }
         }
-        val anchorText = anchor.text().trim().takeIf { it.length in 3..130 }
+        val anchorText = linkElement.text().trim().takeIf { it.length in 3..130 }
 
         val title = headingText ?: anchorTitle ?: imgAlt ?: anchorText ?: return null
         if (isBoilerplateTitle(title)) return null
@@ -420,6 +436,55 @@ object UniversalDomExtractor {
             }
         }
 
+        // Check <noscript><img src="..."></noscript> lazy-load fallbacks
+        val noscript = element.selectFirst("noscript")
+        if (noscript != null) {
+            val noscriptHtml = noscript.html().trim()
+            if (noscriptHtml.contains("<img", ignoreCase = true)) {
+                try {
+                    val parsedImg = Jsoup.parseBodyFragment(noscriptHtml).selectFirst("img")
+                    if (parsedImg != null) {
+                        val nsCandidates = listOf(
+                            parsedImg.attr("data-src"),
+                            parsedImg.attr("data-original"),
+                            extractFirstSrcsetUrl(parsedImg.attr("srcset")),
+                            parsedImg.attr("src")
+                        )
+                        for (raw in nsCandidates) {
+                            val clean = raw.trim()
+                            if (clean.isNotEmpty() && !isPlaceholderImageUrl(clean)) {
+                                DomainNormalizer.resolveRelativeUrl(baseUrl, clean)?.let { return it }
+                            }
+                        }
+                    }
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun extractSpaLinkFromElement(element: Element): Pair<Element, String>? {
+        val candidateEl = element.takeIf {
+            it.hasAttr("data-href") || it.hasAttr("data-url") || it.hasAttr("data-link") || it.hasAttr("onclick")
+        } ?: element.selectFirst("[data-href], [data-url], [data-link], [onclick]") ?: return null
+
+        val attrUrl = candidateEl.attr("data-href").trim()
+            .ifBlank { candidateEl.attr("data-url").trim() }
+            .ifBlank { candidateEl.attr("data-link").trim() }
+        if (attrUrl.isNotEmpty() && !attrUrl.startsWith("javascript:", ignoreCase = true) && attrUrl != "#") {
+            return candidateEl to attrUrl
+        }
+
+        val onclick = candidateEl.attr("onclick").trim()
+        if (onclick.isNotEmpty()) {
+            val match = ONCLICK_URL_REGEX.find(onclick)
+            val target = match?.groupValues?.getOrNull(1)?.trim()
+            if (!target.isNullOrBlank()) {
+                return candidateEl to target
+            }
+        }
         return null
     }
 
