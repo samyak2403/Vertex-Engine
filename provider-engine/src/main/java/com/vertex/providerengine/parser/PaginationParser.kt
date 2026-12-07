@@ -107,13 +107,35 @@ object PaginationParser {
 
     fun buildPageUrl(baseUrl: String, page: Int, paginationInfo: PaginationInfo): String {
         if (page <= 1) return baseUrl
-        if (page == 2 && !paginationInfo.nextPageUrl.isNullOrBlank()) {
-            return paginationInfo.nextPageUrl
+        val nextUrl = paginationInfo.nextPageUrl
+        if (page == 2 && !nextUrl.isNullOrBlank() && isNextUrlScopedToBase(baseUrl, nextUrl)) {
+            return nextUrl
         }
         val param = paginationInfo.pageQueryParam ?: "page"
         return when (paginationInfo.strategy) {
-            PaginationStrategy.PATH_SEGMENT -> "${baseUrl.trimEnd('/')}/page/$page"
+            PaginationStrategy.PATH_SEGMENT -> {
+                val baseNoQuery = baseUrl.substringBefore('?').substringBefore('#')
+                    .replace(Regex("/page/\\d+/?$", RegexOption.IGNORE_CASE), "")
+                    .trimEnd('/')
+                val query = baseUrl.substringAfter('?', missingDelimiterValue = "").substringBefore('#')
+                if (query.isNotEmpty()) "$baseNoQuery/page/$page?$query" else "$baseNoQuery/page/$page"
+            }
             else -> appendOrReplaceQueryParam(baseUrl, param, page.toString())
+        }
+    }
+
+    private fun isNextUrlScopedToBase(baseUrl: String, nextUrl: String): Boolean {
+        return try {
+            val baseUri = URI(baseUrl)
+            val nextUri = URI(nextUrl)
+            if (!baseUri.host.equals(nextUri.host, ignoreCase = true)) return false
+            val basePath = baseUri.path.orEmpty().trimEnd('/')
+            if (basePath.isEmpty()) return true
+            val nextPath = nextUri.path.orEmpty().trimEnd('/')
+            nextPath.equals(basePath, ignoreCase = true) ||
+                nextPath.startsWith("$basePath/", ignoreCase = true)
+        } catch (_: Exception) {
+            false
         }
     }
 

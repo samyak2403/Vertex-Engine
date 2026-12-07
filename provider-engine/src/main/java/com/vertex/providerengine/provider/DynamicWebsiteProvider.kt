@@ -92,6 +92,8 @@ class DynamicWebsiteProvider(
     @Volatile
     private var activeBaseUrl: String = config.baseUrl
 
+    private val filterNextPageMap = java.util.concurrent.ConcurrentHashMap<String, String>()
+
     private fun currentBaseUrl(): String = activeBaseUrl
 
     private fun rewriteForActiveOrigin(url: String): String {
@@ -384,9 +386,14 @@ class DynamicWebsiteProvider(
             .ifBlank { config.baseUrl }
 
         val paginationInfo = config.lastReport?.paginationInfo ?: PaginationInfo()
+        val normTargetKey = targetBase.trimEnd('/').lowercase(Locale.ROOT)
+        if (page == 1 && forceRefresh) {
+            filterNextPageMap.keys.removeIf { it.startsWith("$normTargetKey|") }
+        }
 
         val targetUrl = if (page > 1) {
-            PaginationParser.buildPageUrl(targetBase, page, paginationInfo)
+            filterNextPageMap["$normTargetKey|$page"]
+                ?: PaginationParser.buildPageUrl(targetBase, page, paginationInfo)
         } else {
             targetBase
         }
@@ -466,6 +473,13 @@ class DynamicWebsiteProvider(
             filterByGroup(deduplicatePosts(config.lastReport?.initialPosts.orEmpty()), groupFilter)
         } else {
             filterByGroup(deduplicatePosts(extracted.items), groupFilter)
+        }
+
+        // Record discovered nextPageUrl for this specific category/filter so page + 1 follows the exact cursor/path
+        if (!extracted.nextPageUrl.isNullOrBlank() &&
+            !extracted.nextPageUrl.trimEnd('/').equals(fetch.finalUrl.trimEnd('/'), ignoreCase = true)
+        ) {
+            filterNextPageMap["$normTargetKey|${page + 1}"] = extracted.nextPageUrl
         }
 
         // Only surface sub-categories when browsing a non-home category URL
@@ -880,8 +894,8 @@ class DynamicWebsiteProvider(
 
     private fun isSoft404HtmlBody(html: String): Boolean {
         if (html.isBlank()) return true
-        val lower = html.take(6000).lowercase(Locale.ROOT)
-        val titleMatch = Regex("<title[^>]*>([^<]{1,140})</title>", RegexOption.IGNORE_CASE).find(lower)
+        val headLower = html.take(6000).lowercase(Locale.ROOT)
+        val titleMatch = Regex("<title[^>]*>([^<]{1,140})</title>", RegexOption.IGNORE_CASE).find(headLower)
         val titleText = titleMatch?.groupValues?.get(1)?.trim().orEmpty()
         if (titleText.contains("404") ||
             titleText.contains("page not found") ||
@@ -889,12 +903,13 @@ class DynamicWebsiteProvider(
             titleText.contains("doesn't exist") ||
             titleText.contains("does not exist")
         ) {
-            // Confirm there is no real movie/video metadata in the page
-            val hasMediaSignal = lower.contains("application/ld+json") ||
-                lower.contains("og:video") ||
-                lower.contains("<video") ||
-                lower.contains(".m3u8") ||
-                lower.contains("<iframe")
+            // Confirm across the full document (up to 120 KB) that there is no real movie/video metadata
+            val bodySampleLower = html.take(120_000).lowercase(Locale.ROOT)
+            val hasMediaSignal = bodySampleLower.contains("application/ld+json") ||
+                bodySampleLower.contains("og:video") ||
+                bodySampleLower.contains("<video") ||
+                bodySampleLower.contains(".m3u8") ||
+                bodySampleLower.contains("<iframe")
             return !hasMediaSignal
         }
         return false
@@ -1070,17 +1085,32 @@ class DynamicWebsiteProvider(
         private const val MAX_404_PREFIX_PROBES = 10
 
         fun deduplicatePosts(posts: List<MediaPost>): List<MediaPost> {
-            val seenUrls = hashSetOf<String>()
-            val seenTitles = hashSetOf<String>()
-            val result = mutableListOf<MediaPost>()
+            val byUrl = LinkedHashMap<String, MediaPost>()
+            val seenTitleYear = hashSetOf<String>()
             for (post in posts) {
-                val normUrl = post.contentUrl.trimEnd('/').lowercase(Locale.ROOT)
-                val normTitle = post.title.trim().lowercase(Locale.ROOT)
-                if (seenUrls.add(normUrl) && (normTitle.isEmpty() || seenTitles.add("$normTitle|${post.releaseYear}"))) {
-                    result.add(post)
+                val normUrl = post.contentUrl.substringBefore('#').trimEnd('/').lowercase(Locale.ROOT)
+                val existing = byUrl[normUrl]
+                if (existing != null) {
+                    // Merge richer metadata if the same URL appears twice (e.g. text link + poster card)
+                    byUrl[normUrl] = existing.copy(
+                        title = if (existing.title.length >= post.title.length) existing.title else post.title,
+                        description = existing.description ?: post.description,
+                        imageUrl = existing.imageUrl ?: post.imageUrl,
+                        releaseYear = existing.releaseYear ?: post.releaseYear,
+                        rating = existing.rating ?: post.rating,
+                        category = existing.category ?: post.category,
+                        genres = if (existing.genres.isNotEmpty()) existing.genres else post.genres
+                    )
+                    continue
                 }
+                val normTitle = post.title.trim().lowercase(Locale.ROOT)
+                if (normTitle.isNotEmpty() && post.releaseYear != null) {
+                    val key = "$normTitle|${post.releaseYear}|${post.isCategoryCard}"
+                    if (!seenTitleYear.add(key)) continue
+                }
+                byUrl[normUrl] = post
             }
-            return result
+            return byUrl.values.toList()
         }
     }
 }

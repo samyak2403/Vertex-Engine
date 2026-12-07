@@ -53,11 +53,14 @@ class UniversalStreamResolver(
 
         val trace = mutableListOf<String>()
 
-        // Stage 2: Fetch primary content page (with WebView recovery on 403/503/JS challenge)
-        var res = requestManager.get(
+        // Stage 2: Fetch primary content page (with UA fallback, HTML/JS redirects & WebView recovery on 403/503/JS challenge)
+        val rawStreams = mutableListOf<MediaStream>()
+        val allEmbedCandidates = linkedMapOf<String, EmbedCandidate>()
+        var res = fetchWithUaAndRedirectFallback(
             url = contentUrl,
+            config = config,
             policy = policy,
-            customHeaders = baseHeaders,
+            headers = baseHeaders,
             useCache = true
         )
 
@@ -76,9 +79,18 @@ class UniversalStreamResolver(
                 policy = policy,
                 userAgent = userAgent
             )
-            if (spaRecovery != null && (spaRecovery.renderedHtml.isNotBlank() || spaRecovery.observedMediaRequests.isNotEmpty())) {
+            if (spaRecovery != null && (spaRecovery.renderedHtml.isNotBlank() || spaRecovery.observedMediaRequests.isNotEmpty() || spaRecovery.observedManifestUrls.isNotEmpty())) {
                 val finalUrl = spaRecovery.finalUrl ?: contentUrl
                 requestManager.syncWebViewCookies(finalUrl, spaRecovery.cookieHeader)
+                // Preserve any network-intercepted streams and embeds captured during Stage-2 WebView recovery!
+                collectFromSpaRender(
+                    spaRes = spaRecovery,
+                    targetUrl = finalUrl,
+                    config = config,
+                    userAgent = userAgent,
+                    outputStreams = rawStreams,
+                    allEmbedCandidates = allEmbedCandidates
+                )
                 res = ProviderResult.ok(
                     data = com.vertex.providerengine.network.HttpFetchResponse(
                         finalUrl = finalUrl,
@@ -90,7 +102,7 @@ class UniversalStreamResolver(
                     ),
                     source = finalUrl
                 )
-                trace.add("Stage 2 recovered via WebView fallback after HTTP block/challenge.")
+                trace.add("Stage 2 recovered via WebView fallback after HTTP block/challenge (${countPlayable(rawStreams)} stream(s) sniffed).")
             }
         }
 
@@ -104,8 +116,6 @@ class UniversalStreamResolver(
         }
 
         val pageUrl = res.data.finalUrl
-        val rawStreams = mutableListOf<MediaStream>()
-        val allEmbedCandidates = linkedMapOf<String, EmbedCandidate>()
 
         val extracted = metadataExtractor.extractFromResponse(res.data, config.customRules)
         if (extracted != null) {
@@ -292,10 +302,11 @@ class UniversalStreamResolver(
             }
 
             fetchedCount++
-            val embedRes = requestManager.get(
+            val embedRes = fetchWithUaAndRedirectFallback(
                 url = candidate.url,
+                config = config,
                 policy = policy,
-                customHeaders = embedHeaders,
+                headers = embedHeaders,
                 useCache = true
             )
             if (!embedRes.success || embedRes.data == null) continue
@@ -438,6 +449,58 @@ class UniversalStreamResolver(
         }
 
         return newlyFoundEmbeds
+    }
+
+    private suspend fun fetchWithUaAndRedirectFallback(
+        url: String,
+        config: ProviderConfig,
+        policy: NetworkSecurityPolicy,
+        headers: Map<String, String>,
+        useCache: Boolean,
+        redirectDepth: Int = 0
+    ): ProviderResult<com.vertex.providerengine.network.HttpFetchResponse> {
+        var res = requestManager.get(
+            url = url,
+            policy = policy,
+            customHeaders = headers,
+            useCache = useCache
+        )
+        if ((!res.success || res.data == null) && res.error?.httpStatus in setOf(403, 406)) {
+            val altProfile = if (config.userAgentProfile == com.vertex.providerengine.models.UserAgentProfile.DESKTOP_CHROME) {
+                com.vertex.providerengine.models.UserAgentProfile.ANDROID_CHROME
+            } else {
+                com.vertex.providerengine.models.UserAgentProfile.DESKTOP_CHROME
+            }
+            val altHeaders = headers.toMutableMap().apply {
+                put("User-Agent", altProfile.headerValue)
+            }
+            val altRes = requestManager.get(
+                url = url,
+                policy = policy,
+                customHeaders = altHeaders,
+                useCache = false
+            )
+            if (altRes.success && altRes.data != null) {
+                res = altRes
+            }
+        }
+        if (redirectDepth < 2 && res.success && res.data != null && res.data.mediaKind == ResponseMediaKind.HTML) {
+            val htmlRedirect = RequestManager.extractHtmlRedirectTarget(res.data.body, res.data.finalUrl)
+            if (htmlRedirect != null && !htmlRedirect.equals(res.data.finalUrl, ignoreCase = true)) {
+                val hopped = fetchWithUaAndRedirectFallback(
+                    url = htmlRedirect,
+                    config = config,
+                    policy = policy,
+                    headers = headers,
+                    useCache = useCache,
+                    redirectDepth = redirectDepth + 1
+                )
+                if (hopped.success && hopped.data != null) {
+                    return hopped
+                }
+            }
+        }
+        return res
     }
 
     private fun countPlayable(streams: List<MediaStream>): Int {

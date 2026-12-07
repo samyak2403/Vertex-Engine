@@ -81,7 +81,15 @@ class SessionCookieJar : CookieJar {
     fun syncFromWebView(pageUrl: String, cookieHeader: String?) {
         if (cookieHeader.isNullOrBlank()) return
         val httpUrl = pageUrl.toHttpUrlOrNull() ?: return
-        val hostMap = store.computeIfAbsent(httpUrl.host.lowercase()) { ConcurrentHashMap() }
+        val primaryHost = httpUrl.host.lowercase()
+        val targetHosts = buildList {
+            add(primaryHost)
+            // Share www.example.com cookies with apex/sibling subdomains (api.example.com, cdn.example.com)
+            if (primaryHost.startsWith("www.")) {
+                val apex = primaryHost.removePrefix("www.")
+                if (apex.contains('.')) add(apex)
+            }
+        }
         cookieHeader.split(';').forEach { pair ->
             val trimmed = pair.trim()
             val eqIdx = trimmed.indexOf('=')
@@ -89,14 +97,21 @@ class SessionCookieJar : CookieJar {
             val name = trimmed.substring(0, eqIdx).trim()
             val value = trimmed.substring(eqIdx + 1).trim()
             if (name.isEmpty()) return@forEach
-            val cookie = Cookie.Builder()
-                .name(name)
-                .value(value)
-                .domain(httpUrl.host)
-                .path("/")
-                .apply { if (httpUrl.isHttps) secure() }
-                .build()
-            hostMap["$name|/"] = cookie
+            for (domainHost in targetHosts) {
+                try {
+                    val cookie = Cookie.Builder()
+                        .name(name)
+                        .value(value)
+                        .domain(domainHost)
+                        .path("/")
+                        .apply { if (httpUrl.isHttps) secure() }
+                        .build()
+                    val hostMap = store.computeIfAbsent(domainHost) { ConcurrentHashMap() }
+                    hostMap["$name|/"] = cookie
+                } catch (_: IllegalArgumentException) {
+                    // Skip malformed individual cookies without aborting remaining valid session cookies
+                }
+            }
         }
     }
 
@@ -128,6 +143,34 @@ object HttpClientFactory {
             .connectTimeout(connectTimeoutSeconds, TimeUnit.SECONDS)
             .readTimeout(readTimeoutSeconds, TimeUnit.SECONDS)
             .writeTimeout(writeTimeoutSeconds, TimeUnit.SECONDS)
+            .build()
+    }
+
+    /**
+     * Derives a Media3 / ExoPlayer-safe OkHttpClient that shares the engine's connection pool,
+     * SafeDnsResolver, and SessionCookieJar while following 301/302/307/308 CDN redirects
+     * and validating every redirect hop against UrlValidator to prevent SSRF.
+     */
+    fun createPlaybackClient(
+        baseClient: OkHttpClient,
+        allowHttp: Boolean = true,
+        allowLoopbackForTesting: Boolean = false
+    ): OkHttpClient {
+        val policy = NetworkSecurityPolicy(
+            allowHttp = allowHttp,
+            allowLoopbackForTesting = allowLoopbackForTesting
+        )
+        return baseClient.newBuilder()
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .addNetworkInterceptor { chain ->
+                val reqUrl = chain.request().url.toString()
+                val validation = UrlValidator.validate(reqUrl, policy)
+                if (validation is UrlValidationResult.Invalid) {
+                    throw SecurityBlockedException("Blocked playback request to '$reqUrl': ${validation.reason}")
+                }
+                chain.proceed(chain.request())
+            }
             .build()
     }
 }

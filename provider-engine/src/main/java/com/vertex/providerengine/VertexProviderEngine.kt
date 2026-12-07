@@ -25,6 +25,7 @@ import okhttp3.OkHttpClient
  */
 class VertexProviderEngine private constructor(
     val httpClient: OkHttpClient,
+    val playbackHttpClient: OkHttpClient,
     val cache: ProviderCache,
     val configStore: ProviderConfigStore,
     val requestManager: RequestManager,
@@ -45,6 +46,7 @@ class VertexProviderEngine private constructor(
             val cache = RoomProviderCache(db.cachedResponseDao())
             val configStore = RoomProviderConfigStore(db.providerConfigDao())
             val httpClient = HttpClientFactory.create()
+            val playbackHttpClient = HttpClientFactory.createPlaybackClient(httpClient, allowHttp = true)
             val requestManager = RequestManager(httpClient = httpClient, cache = cache)
             val spaRenderer = AndroidSandboxedWebViewRenderer(appContext)
             val factory = ProviderFactory(
@@ -64,6 +66,7 @@ class VertexProviderEngine private constructor(
             )
             return VertexProviderEngine(
                 httpClient = httpClient,
+                playbackHttpClient = playbackHttpClient,
                 cache = cache,
                 configStore = configStore,
                 requestManager = requestManager,
@@ -82,6 +85,11 @@ class VertexProviderEngine private constructor(
             val cache = InMemoryProviderCache()
             val configStore = InMemoryProviderConfigStore()
             val httpClient = HttpClientFactory.create(allowLoopbackForTesting = allowLoopbackForTesting)
+            val playbackHttpClient = HttpClientFactory.createPlaybackClient(
+                baseClient = httpClient,
+                allowHttp = true,
+                allowLoopbackForTesting = allowLoopbackForTesting
+            )
             val requestManager = RequestManager(httpClient = httpClient, cache = cache)
             val factory = ProviderFactory(
                 requestManager = requestManager,
@@ -102,6 +110,7 @@ class VertexProviderEngine private constructor(
             )
             return VertexProviderEngine(
                 httpClient = httpClient,
+                playbackHttpClient = playbackHttpClient,
                 cache = cache,
                 configStore = configStore,
                 requestManager = requestManager,

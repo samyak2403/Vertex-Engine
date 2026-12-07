@@ -207,6 +207,25 @@ class RequestManager(
                 )
             }
 
+            val refererValue = headers.entries.firstOrNull { it.key.equals("Referer", ignoreCase = true) }?.value
+            val currentOrigin = try {
+                DomainNormalizer.normalize(currentUrl).baseOrigin
+            } catch (_: Exception) {
+                null
+            }
+            val refererOrigin = refererValue?.let {
+                try {
+                    DomainNormalizer.normalize(it).baseOrigin
+                } catch (_: Exception) {
+                    null
+                }
+            }
+            val secFetchSite = when {
+                refererOrigin == null -> "none"
+                currentOrigin != null && refererOrigin.equals(currentOrigin, ignoreCase = true) -> "same-origin"
+                else -> "cross-site"
+            }
+
             val requestBuilder = Request.Builder()
                 .url(currentUrl)
                 .header("User-Agent", HttpClientFactory.DEFAULT_USER_AGENT)
@@ -215,10 +234,14 @@ class RequestManager(
                 .header("Upgrade-Insecure-Requests", "1")
                 .header("Sec-Fetch-Dest", "document")
                 .header("Sec-Fetch-Mode", "navigate")
-                .header("Sec-Fetch-Site", if (headers.keys.any { it.equals("Referer", ignoreCase = true) }) "same-origin" else "none")
+                .header("Sec-Fetch-Site", secFetchSite)
                 .header("Sec-Fetch-User", "?1")
 
             headers.forEach { (key, value) ->
+                // On cross-origin redirects, avoid forwarding a stale Origin header from a prior host
+                if (hop > 0 && key.equals("Origin", ignoreCase = true) && currentOrigin != null && !value.equals(currentOrigin, ignoreCase = true)) {
+                    return@forEach
+                }
                 requestBuilder.header(key, value)
             }
 

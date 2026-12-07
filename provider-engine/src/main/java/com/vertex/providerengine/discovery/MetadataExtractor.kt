@@ -129,11 +129,27 @@ class MetadataExtractor {
         val og = bundle.openGraph
         val doc = bundle.document
 
-        val title = ld?.title
+        val rawTitle = ld?.title
             ?: og.title
             ?: doc.selectFirst("h1, [class~=(?i)title]")?.text()?.trim()?.takeIf { it.isNotEmpty() }
             ?: doc.title().trim().takeIf { it.isNotEmpty() }
-            ?: return null
+
+        val title = rawTitle ?: run {
+            val hasUsefulContent = bundle.extractedStreams.isNotEmpty() ||
+                bundle.embedCandidates.isNotEmpty() ||
+                bundle.extractedPosts.isNotEmpty() ||
+                !og.image.isNullOrBlank()
+            if (!hasUsefulContent) return null
+            url.substringBefore('?').substringBefore('#').trimEnd('/')
+                .substringAfterLast('/')
+                .substringBeforeLast(".html")
+                .substringBeforeLast(".htm")
+                .replace(Regex("[-_+.]+"), " ")
+                .trim()
+                .replaceFirstChar { it.titlecase(Locale.ROOT) }
+                .takeIf { it.length >= 2 }
+                ?: "Media Item"
+        }
 
         val description = ld?.description
             ?: og.description

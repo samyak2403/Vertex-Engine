@@ -373,7 +373,7 @@ class CatalogBrowserViewModel(
                         subCategories = updatedSubCategories,
                         homeRails = updatedInlineRails,
                         currentPage = page,
-                        hasNextPage = pageData.hasNextPage,
+                        hasNextPage = pageData.hasNextPage && (!append || merged.size > state.posts.size),
                         isLoadingCatalog = false,
                         isRefreshingCatalog = false,
                         isLoadingMore = false,
