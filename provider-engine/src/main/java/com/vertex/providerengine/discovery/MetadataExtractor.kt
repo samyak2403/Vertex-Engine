@@ -14,6 +14,7 @@ import com.vertex.providerengine.parser.JsonLdParser
 import com.vertex.providerengine.parser.JsonParser
 import com.vertex.providerengine.parser.M3uPlaylistParser
 import com.vertex.providerengine.parser.EmbedCandidate
+import com.vertex.providerengine.parser.VertexMetaLinkExtractor
 import org.jsoup.nodes.Document
 import java.util.Locale
 
@@ -130,14 +131,14 @@ class MetadataExtractor {
 
         val title = ld?.title
             ?: og.title
-            ?: doc.selectFirst("h1, [class*=title i]")?.text()?.trim()?.takeIf { it.isNotEmpty() }
+            ?: doc.selectFirst("h1, [class~=(?i)title]")?.text()?.trim()?.takeIf { it.isNotEmpty() }
             ?: doc.title().trim().takeIf { it.isNotEmpty() }
             ?: return null
 
         val description = ld?.description
             ?: og.description
             ?: doc.selectFirst("meta[name=description]")?.attr("content")?.trim()?.takeIf { it.isNotEmpty() }
-            ?: doc.selectFirst("article p, main p, [class*=synopsis i], [class*=description i]")
+            ?: doc.selectFirst("article p, main p, [class~=(?i)(synopsis|description)]")
                 ?.text()?.trim()?.takeIf { it.length >= 15 }
 
         val poster = ld?.poster ?: og.image
@@ -149,18 +150,46 @@ class MetadataExtractor {
         val releaseYear = ld?.releaseYear ?: releaseDate?.take(4)?.toIntOrNull()
         val duration = ld?.duration ?: og.duration?.let { JsonLdParser.formatIsoDuration(it) }
         val language = ld?.language ?: og.locale
+        val htmlEpisodes = extractEpisodesFromHtmlLinks(doc, url)
+        val episodes = (bundle.jsonLd.episodes + htmlEpisodes).distinctBy { it.episodeUrl }
+        val streams = (bundle.extractedStreams + (ld?.discoveredStreams.orEmpty())).distinctBy { it.url }
+
         val contentType = when {
             ld != null && ld.contentType != ContentType.UNKNOWN -> ld.contentType
             og.type?.lowercase(Locale.ROOT)?.contains("movie") == true -> ContentType.MOVIE
             og.type?.lowercase(Locale.ROOT)?.contains("tv_show") == true -> ContentType.SERIES
             og.type?.lowercase(Locale.ROOT)?.contains("episode") == true -> ContentType.EPISODE
             og.type?.lowercase(Locale.ROOT)?.contains("video") == true -> ContentType.VIDEO
+            episodes.size >= 2 -> ContentType.SERIES
             else -> ContentType.UNKNOWN
         }
 
-        val htmlEpisodes = extractEpisodesFromHtmlLinks(doc, url)
-        val episodes = (bundle.jsonLd.episodes + htmlEpisodes).distinctBy { it.episodeUrl }
-        val streams = (bundle.extractedStreams + (ld?.discoveredStreams.orEmpty())).distinctBy { it.url }
+        val vertexExtra = VertexMetaLinkExtractor.extract(
+            document = doc,
+            rawHtml = html,
+            baseUrl = url,
+            contentType = contentType,
+            discoveredStreams = streams,
+            embedCandidates = bundle.embedCandidates
+        )
+
+        val mergedGenres = (ld?.genres.orEmpty() + vertexExtra.htmlGenres).distinctBy { it.lowercase(Locale.ROOT) }
+        val mergedCast = (ld?.cast.orEmpty() + vertexExtra.htmlCast).distinctBy { it.lowercase(Locale.ROOT) }
+
+        val listingPosts = bundle.extractedPosts
+            .filterNot { it.contentUrl.trimEnd('/').equals(url.trimEnd('/'), ignoreCase = true) }
+            .take(60)
+        val urlLooksLikeCategory = com.vertex.providerengine.parser.UniversalCategoryExtractor.looksLikeCategoryUrl(url, title) ||
+            com.vertex.providerengine.parser.UniversalCategoryExtractor.looksLikeCategoryDirectoryPage(url)
+        val hasSingleVideoSignal = streams.isNotEmpty() ||
+            bundle.embedCandidates.isNotEmpty() ||
+            (ld != null && ld.contentType in setOf(ContentType.MOVIE, ContentType.SERIES, ContentType.EPISODE, ContentType.VIDEO)) ||
+            !vertexExtra.imdbId.isNullOrBlank()
+        val isCategoryListing = !hasSingleVideoSignal && (
+            (urlLooksLikeCategory && listingPosts.isNotEmpty()) ||
+                (listingPosts.size >= 3 && vertexExtra.linkList.isEmpty() && episodes.size < 2)
+            )
+        val resolvedContentType = if (isCategoryListing) ContentType.CATEGORY else contentType
 
         val metadata = MediaMetadata(
             title = title,
@@ -170,17 +199,22 @@ class MetadataExtractor {
             backdrop = backdrop,
             releaseDate = releaseDate,
             releaseYear = releaseYear,
-            rating = ld?.rating,
-            genres = ld?.genres.orEmpty(),
-            cast = ld?.cast.orEmpty(),
+            rating = ld?.rating ?: vertexExtra.htmlRating,
+            genres = mergedGenres,
+            cast = mergedCast,
             director = ld?.director,
             duration = duration,
             language = language,
             country = ld?.country,
-            contentType = contentType,
+            contentType = resolvedContentType,
             sourceUrl = url,
             seasonUrls = ld?.seasonUrls.orEmpty(),
-            discoveredStreams = streams
+            discoveredStreams = streams,
+            imdbId = vertexExtra.imdbId,
+            tags = vertexExtra.tags,
+            linkList = vertexExtra.linkList,
+            isCategoryListing = isCategoryListing,
+            listingPosts = if (isCategoryListing) listingPosts else emptyList()
         )
 
         return ExtractedDetailBundle(
@@ -193,23 +227,60 @@ class MetadataExtractor {
 
     private fun extractEpisodesFromHtmlLinks(document: Document, baseUrl: String): List<Episode> {
         val episodes = mutableListOf<Episode>()
+        val sxePattern = Regex("""s(\d{1,2})\s*[\-_.]?\s*e(\d{1,4})""", RegexOption.IGNORE_CASE)
+        val xPattern = Regex("""\b(\d{1,2})x(\d{1,4})\b""", RegexOption.IGNORE_CASE)
         val episodePattern = Regex("""(?:episode|ep)[\s\-_#/:]*(\d{1,4})""", RegexOption.IGNORE_CASE)
         val seasonPattern = Regex("""(?:season|s)[\s\-_]*(\d{1,2})""", RegexOption.IGNORE_CASE)
 
         document.select("a[href]").forEach { anchor ->
             val href = anchor.attr("href").trim()
+            if (href.isEmpty() || href == "#" || href.startsWith("javascript:", ignoreCase = true)) return@forEach
             val text = anchor.text().trim()
-            val combined = "$text $href"
-            val epMatch = episodePattern.find(combined) ?: return@forEach
+            val titleAttr = anchor.attr("title").trim()
+            val combined = "$text $titleAttr $href"
+
+            var seasonNum: Int? = null
+            var epNum: Int? = null
+
+            val sxe = sxePattern.find(combined)
+            val xMatch = if (sxe == null) xPattern.find(combined) else null
+            val epMatch = if (sxe == null && xMatch == null) episodePattern.find(combined) else null
+
+            when {
+                sxe != null -> {
+                    seasonNum = sxe.groupValues[1].toIntOrNull()
+                    epNum = sxe.groupValues[2].toIntOrNull()
+                }
+                xMatch != null -> {
+                    seasonNum = xMatch.groupValues[1].toIntOrNull()
+                    epNum = xMatch.groupValues[2].toIntOrNull()
+                }
+                epMatch != null -> {
+                    epNum = epMatch.groupValues[1].toIntOrNull()
+                    seasonNum = seasonPattern.find(combined)?.groupValues?.get(1)?.toIntOrNull()
+                }
+                else -> {
+                    // Check explicit data-episode / data-ep attributes or numbered links inside episode containers
+                    val dataEp = anchor.attr("data-episode").ifBlank { anchor.attr("data-ep") }.ifBlank { anchor.attr("data-num") }
+                    val parsedDataEp = dataEp.toIntOrNull()
+                    val insideEpisodeList = anchor.parents().take(4).any { parent ->
+                        val clsId = "${parent.className()} ${parent.id()}".lowercase(Locale.ROOT)
+                        clsId.contains("episode") || clsId.contains("ep-list") || clsId.contains("eplist")
+                    }
+                    val pureNum = if (insideEpisodeList) text.toIntOrNull() else null
+                    epNum = parsedDataEp ?: pureNum ?: return@forEach
+                    seasonNum = anchor.attr("data-season").toIntOrNull()
+                        ?: seasonPattern.find(combined)?.groupValues?.get(1)?.toIntOrNull()
+                }
+            }
+
             val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, href) ?: return@forEach
-            val epNum = epMatch.groupValues[1].toIntOrNull()
-            val seasonNum = seasonPattern.find(combined)?.groupValues?.get(1)?.toIntOrNull()
             val img = com.vertex.providerengine.parser.UniversalDomExtractor.extractImageFromElement(anchor, baseUrl)
 
             episodes.add(
                 Episode(
                     id = "ep_html_${resolved.hashCode()}",
-                    title = text.ifBlank { "Episode ${epNum ?: (episodes.size + 1)}" },
+                    title = titleAttr.ifBlank { text }.ifBlank { "Episode ${epNum ?: (episodes.size + 1)}" },
                     episodeNumber = epNum,
                     seasonNumber = seasonNum,
                     thumbnail = img,
@@ -217,6 +288,6 @@ class MetadataExtractor {
                 )
             )
         }
-        return episodes.distinctBy { it.episodeUrl }.take(100)
+        return episodes.distinctBy { it.episodeUrl }.take(150)
     }
 }

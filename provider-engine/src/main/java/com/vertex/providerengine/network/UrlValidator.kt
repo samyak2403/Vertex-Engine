@@ -11,10 +11,10 @@ data class NetworkSecurityPolicy(
     val allowedDomains: Set<String> = emptySet(),
     val requireSameOrigin: Boolean = false,
     val originHost: String? = null,
-    val maxRedirects: Int = 5,
-    val maxResponseBytes: Long = 2_097_152L, // 2 MB hard cap
-    val maxHtmlBytes: Long = 2_097_152L,     // 2 MB HTML cap
-    val maxJsonBytes: Long = 1_572_864L,     // 1.5 MB JSON cap
+    val maxRedirects: Int = 8,
+    val maxResponseBytes: Long = 8_388_608L, // 8 MB safe hard cap for modern media catalogs
+    val maxHtmlBytes: Long = 8_388_608L,     // 8 MB HTML cap
+    val maxJsonBytes: Long = 5_242_880L,     // 5 MB JSON cap
     val allowLoopbackForTesting: Boolean = false
 )
 

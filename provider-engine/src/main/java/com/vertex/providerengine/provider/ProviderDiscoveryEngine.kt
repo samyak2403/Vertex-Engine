@@ -153,12 +153,59 @@ class ProviderDiscoveryEngine(
                 putAll(options.customHeaders)
             }
 
-            val inspectResult = websiteInspector.inspect(
+            var inspectResult = websiteInspector.inspect(
                 url = normalized.normalizedUrl,
                 policy = basePolicy,
                 customHeaders = effectiveHeaders,
                 useCache = false
             )
+
+            var recoveredViaStage3WebView = false
+            val needsStage3WebViewRecovery = (
+                (!inspectResult.success || inspectResult.data == null) &&
+                    (RequestManager.isRecoverableHttpBlock(inspectResult.error?.httpStatus) ||
+                        inspectResult.error?.code == ErrorCode.TIMEOUT ||
+                        inspectResult.error?.code == ErrorCode.NETWORK_ERROR)
+                ) || (
+                inspectResult.success &&
+                    inspectResult.data?.response?.mediaKind == ResponseMediaKind.HTML &&
+                    RequestManager.isLikelyChallengePage(inspectResult.data.response.body)
+                )
+
+            if (needsStage3WebViewRecovery && options.webViewMode != WebViewMode.DISABLED && spaRenderer != null) {
+                val reason = inspectResult.error?.httpStatus?.let { "HTTP $it" } ?: "JS challenge"
+                updateStage(
+                    DiscoveryStage.WEBSITE_INSPECTION,
+                    StageStatus.RUNNING,
+                    "Direct HTTP hit $reason — switching to WebView fallback..."
+                )
+                val spaRecovery = spaRenderer.renderPage(
+                    url = normalized.normalizedUrl,
+                    policy = basePolicy,
+                    userAgent = options.userAgentProfile.headerValue
+                )
+                if (spaRecovery != null && spaRecovery.renderedHtml.isNotBlank()) {
+                    val resolvedFinalUrl = spaRecovery.finalUrl ?: normalized.normalizedUrl
+                    requestManager.syncWebViewCookies(resolvedFinalUrl, spaRecovery.cookieHeader)
+                    val syntheticResponse = com.vertex.providerengine.network.HttpFetchResponse(
+                        finalUrl = resolvedFinalUrl,
+                        statusCode = 200,
+                        contentType = "text/html; charset=utf-8",
+                        mediaKind = ResponseMediaKind.HTML,
+                        body = spaRecovery.renderedHtml,
+                        headers = emptyMap()
+                    )
+                    inspectResult = ProviderResult.ok(
+                        data = com.vertex.providerengine.discovery.WebsiteInspectionResult(
+                            response = syntheticResponse,
+                            serverFingerprint = listOf("WebView Fallback")
+                        ),
+                        source = resolvedFinalUrl
+                    )
+                    recoveredViaStage3WebView = true
+                    warnings.add("Direct HTTP returned $reason; recovered automatically using Chromium WebView fallback.")
+                }
+            }
 
             if (!inspectResult.success || inspectResult.data == null) {
                 val err = inspectResult.error
@@ -204,7 +251,11 @@ class ProviderDiscoveryEngine(
             updateStage(
                 DiscoveryStage.WEBSITE_INSPECTION,
                 StageStatus.COMPLETED,
-                "HTTP ${response.statusCode} • ${response.mediaKind.name} (${response.byteSize / 1024} KB)",
+                if (recoveredViaStage3WebView) {
+                    "Recovered via WebView • HTML (${response.byteSize / 1024} KB)"
+                } else {
+                    "HTTP ${response.statusCode} • ${response.mediaKind.name} (${response.byteSize / 1024} KB)"
+                },
                 System.currentTimeMillis() - s3Start
             )
 
@@ -232,7 +283,11 @@ class ProviderDiscoveryEngine(
             var candidateOpenSearchUrls = emptyList<String>()
             var candidateJsonHints = mutableListOf<String>()
             var looksLikeSpaShell = false
-            var usedWebViewFallback = false
+            var usedWebViewFallback = recoveredViaStage3WebView
+            if (recoveredViaStage3WebView) {
+                features.add(ProviderFeature.WEBVIEW_SPA)
+                detectedFormats.add("WebView Rendered DOM")
+            }
 
             if (options.customRules.hasAnyRules) {
                 features.add(ProviderFeature.CUSTOM_SELECTORS)
@@ -581,12 +636,19 @@ class ProviderDiscoveryEngine(
 
             // Stage 7: Sandboxed WebView SPA Fallback (runs when static discovery found few/no items or mode == ALWAYS)
             val s7Start = System.currentTimeMillis()
-            val shouldRunWebView = response.mediaKind == ResponseMediaKind.HTML &&
+            val shouldRunWebView = !recoveredViaStage3WebView &&
+                response.mediaKind == ResponseMediaKind.HTML &&
                 spaRenderer != null &&
                 (options.webViewMode == WebViewMode.ALWAYS ||
                     (options.webViewMode == WebViewMode.AUTO_SPA_FALLBACK && (looksLikeSpaShell || posts.isEmpty())))
 
-            if (shouldRunWebView) {
+            if (recoveredViaStage3WebView) {
+                updateStage(
+                    DiscoveryStage.SANDBOXED_WEBVIEW_SPA_FALLBACK,
+                    StageStatus.COMPLETED,
+                    "Completed during Stage 3 HTTP recovery (${posts.size} items)"
+                )
+            } else if (shouldRunWebView) {
                 updateStage(
                     DiscoveryStage.SANDBOXED_WEBVIEW_SPA_FALLBACK,
                     StageStatus.RUNNING,
@@ -594,20 +656,21 @@ class ProviderDiscoveryEngine(
                 )
                 coroutineContext.ensureActive()
 
-                val spaResult = spaRenderer!!.renderPage(
+                val spaResult = spaRenderer.renderPage(
                     url = response.finalUrl,
-                    policy = sameOriginPolicy,
+                    policy = basePolicy,
                     userAgent = options.userAgentProfile.headerValue
                 )
 
                 if (spaResult != null && spaResult.renderedHtml.isNotBlank()) {
                     usedWebViewFallback = true
+                    requestManager.syncWebViewCookies(spaResult.finalUrl ?: response.finalUrl, spaResult.cookieHeader)
                     features.add(ProviderFeature.WEBVIEW_SPA)
                     detectedFormats.add("SPA Rendered DOM")
 
                     val spaHtmlResult = htmlDiscovery.analyze(
                         html = spaResult.renderedHtml,
-                        baseUrl = response.finalUrl,
+                        baseUrl = spaResult.finalUrl ?: response.finalUrl,
                         customRules = options.customRules,
                         enableDeepDomClustering = options.enableDeepDomClustering
                     )
@@ -681,8 +744,30 @@ class ProviderDiscoveryEngine(
                 warnings.addAll(jsonRes.warnings)
                 if (jsonRes.validatedEndpoints.isNotEmpty()) {
                     features.add(ProviderFeature.JSON_API)
-                    if (jsonRes.validatedEndpoints.any { it.kind == EndpointKind.WORDPRESS_REST_API }) {
+                    val wpPostsEp = jsonRes.validatedEndpoints.firstOrNull { it.kind == EndpointKind.WORDPRESS_REST_API }
+                    if (wpPostsEp != null) {
                         features.add(ProviderFeature.WORDPRESS_API)
+                        val wpCatsUrl = DomainNormalizer.resolveRelativeUrl(
+                            normalized.baseOrigin,
+                            "/wp-json/wp/v2/categories?per_page=50&hide_empty=true"
+                        )
+                        if (wpCatsUrl != null) {
+                            val wpCatRes = requestManager.get(
+                                url = wpCatsUrl,
+                                policy = sameOriginPolicy,
+                                customHeaders = effectiveHeaders,
+                                useCache = true
+                            )
+                            if (wpCatRes.success && wpCatRes.data?.mediaKind == ResponseMediaKind.JSON) {
+                                val wpCatalogs = com.vertex.providerengine.parser.UniversalCategoryExtractor
+                                    .parseWordPressCategoriesJson(
+                                        rawJson = wpCatRes.data.body,
+                                        baseUrl = normalized.baseOrigin,
+                                        postsApiBaseUrl = wpPostsEp.url
+                                    )
+                                catalogs.addAll(wpCatalogs)
+                            }
+                        }
                     }
                     detectedFormats.add("JSON")
                     endpoints.addAll(jsonRes.validatedEndpoints)
@@ -954,20 +1039,47 @@ class ProviderDiscoveryEngine(
         posts: List<MediaPost>
     ): List<CatalogItem> {
         val result = mutableListOf<CatalogItem>()
-        if (posts.isNotEmpty()) {
-            result.add(
-                CatalogItem(
-                    id = "all_items",
-                    title = "All Discovered",
-                    category = "All",
-                    filter = baseOrigin,
-                    page = 1,
-                    sourceUrl = baseOrigin,
-                    itemCount = posts.size
-                )
+        result.add(
+            CatalogItem(
+                id = "all_items",
+                title = "Home",
+                category = "Home",
+                filter = baseOrigin,
+                page = 1,
+                sourceUrl = baseOrigin,
+                itemCount = posts.size.takeIf { it > 0 },
+                group = "Overview",
+                isHome = true
             )
-        }
+        )
         result.addAll(discoveredCategories)
+
+        // Add inline section categories derived from grouped posts when not already represented
+        val existingTitles = result.map { it.title.lowercase(Locale.ROOT) }.toMutableSet()
+        val sectionBuckets = posts
+            .filter { !it.category.isNullOrBlank() }
+            .groupBy { it.category!!.trim() }
+            .filter { (sec, items) -> sec.length in 2..36 && items.size >= 2 }
+
+        sectionBuckets.forEach { (sectionName, sectionItems) ->
+            if (existingTitles.add(sectionName.lowercase(Locale.ROOT))) {
+                val slug = sectionName.lowercase(Locale.ROOT).replace(Regex("[^a-z0-9]+"), "-").trim('-')
+                result.add(
+                    CatalogItem(
+                        id = "sec_${slug}_${sectionName.hashCode()}",
+                        title = sectionName,
+                        category = sectionName,
+                        filter = "$baseOrigin#section=$sectionName",
+                        page = 1,
+                        sourceUrl = baseOrigin,
+                        itemCount = sectionItems.size,
+                        group = "Sections",
+                        isHome = false
+                    )
+                )
+            }
+        }
+
         endpoints.filter {
             it.kind in setOf(
                 EndpointKind.RSS_FEED,
@@ -985,11 +1097,13 @@ class ProviderDiscoveryEngine(
                     filter = ep.url,
                     page = 1,
                     sourceUrl = ep.url,
-                    itemCount = ep.itemCount.takeIf { it > 0 }
+                    itemCount = ep.itemCount.takeIf { it > 0 },
+                    group = "Feeds & APIs",
+                    isHome = false
                 )
             )
         }
-        return result.distinctBy { it.filter }
+        return result.distinctBy { it.filter.trimEnd('/').lowercase(Locale.ROOT) }
     }
 
     private fun deriveDisplayName(domain: String): String {

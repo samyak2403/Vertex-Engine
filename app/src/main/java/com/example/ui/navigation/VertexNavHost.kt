@@ -156,7 +156,11 @@ fun VertexEngineApp(
                                     inspectFeeds = state.inspectFeeds
                                 )
                             )
-                        }
+                        },
+                        onManifestUrlChange = discoveryViewModel::onManifestUrlChange,
+                        onFetchManifest = discoveryViewModel::fetchManifest,
+                        onImportManifestEntry = discoveryViewModel::importManifestProvider,
+                        onImportAllManifestEntries = discoveryViewModel::importAllManifestProviders
                     )
                 }
 
@@ -249,6 +253,10 @@ fun VertexEngineApp(
                         uiState = browserState,
                         onNavigateBack = { navController.popBackStack() },
                         onSelectCatalog = { item -> browserViewModel.selectCatalog(route.providerId, item) },
+                        onSelectSubCategory = { sub -> browserViewModel.selectSubCategory(route.providerId, sub) },
+                        onRefreshCatalog = { browserViewModel.refreshCurrentView(route.providerId) },
+                        onSetLayoutMode = browserViewModel::setLayoutMode,
+                        onCategorySearchQueryChange = browserViewModel::onCategorySearchQueryChange,
                         onLoadNextPage = { browserViewModel.loadNextPage(route.providerId) },
                         onOpenSearch = { navController.navigate(SearchRoute(route.providerId)) },
                         onOpenMediaDetails = { post ->
@@ -259,6 +267,30 @@ fun VertexEngineApp(
                                     fallbackTitle = post.title
                                 )
                             )
+                        },
+                        onQuickPlay = { post ->
+                            navController.navigate(
+                                StreamInfoRoute(
+                                    providerId = route.providerId,
+                                    contentUrl = post.contentUrl,
+                                    mediaTitle = post.title
+                                )
+                            )
+                        },
+                        onOpenCategoryInLiveBrowser = { url, title ->
+                            navController.navigate(
+                                StreamInfoRoute(
+                                    providerId = route.providerId,
+                                    contentUrl = url,
+                                    mediaTitle = title
+                                )
+                            )
+                        },
+                        onOpenCategoryPost = { post ->
+                            browserViewModel.drillIntoCategory(route.providerId, post)
+                        },
+                        onNavigateUpCategoryDrill = {
+                            browserViewModel.navigateUpCategoryDrill(route.providerId)
                         }
                     )
                 }
@@ -290,6 +322,21 @@ fun VertexEngineApp(
                                     fallbackTitle = post.title
                                 )
                             )
+                        },
+                        onQuickPlay = { post ->
+                            navController.navigate(
+                                StreamInfoRoute(
+                                    providerId = route.providerId,
+                                    contentUrl = post.contentUrl,
+                                    mediaTitle = post.title
+                                )
+                            )
+                        },
+                        onOpenCategoryPost = { post ->
+                            browserViewModel.drillIntoCategory(route.providerId, post)
+                            navController.navigate(ContentCatalogRoute(route.providerId)) {
+                                launchSingleTop = true
+                            }
                         }
                     )
                 }
@@ -298,8 +345,12 @@ fun VertexEngineApp(
                 composable<MediaDetailsRoute> { entry ->
                     val route = entry.toRoute<MediaDetailsRoute>()
                     val detailState by detailViewModel.uiState.collectAsStateWithLifecycle()
-                    LaunchedEffect(route.providerId, route.contentUrl) {
-                        detailViewModel.loadMetadata(route.providerId, route.contentUrl)
+                    LaunchedEffect(route.providerId, route.contentUrl, route.fallbackTitle) {
+                        detailViewModel.loadMetadata(
+                            providerId = route.providerId,
+                            contentUrl = route.contentUrl,
+                            fallbackTitle = route.fallbackTitle
+                        )
                     }
                     MediaDetailsScreen(
                         uiState = detailState,
@@ -323,6 +374,38 @@ fun VertexEngineApp(
                                     mediaTitle = title
                                 )
                             )
+                        },
+                        onOpenListingPost = { post ->
+                            if (post.isCategoryCard) {
+                                browserViewModel.drillIntoCategory(route.providerId, post)
+                                navController.navigate(ContentCatalogRoute(route.providerId)) {
+                                    launchSingleTop = true
+                                }
+                            } else {
+                                navController.navigate(
+                                    MediaDetailsRoute(
+                                        providerId = route.providerId,
+                                        contentUrl = post.contentUrl,
+                                        fallbackTitle = post.title
+                                    )
+                                )
+                            }
+                        },
+                        onQuickPlayListingPost = { post ->
+                            navController.navigate(
+                                StreamInfoRoute(
+                                    providerId = route.providerId,
+                                    contentUrl = post.contentUrl,
+                                    mediaTitle = post.title
+                                )
+                            )
+                        },
+                        onToggleRawDetails = detailViewModel::toggleRawMetadataOverride,
+                        onRetry = detailViewModel::retryMetadata,
+                        onSearchTitle = { query ->
+                            browserViewModel.onSearchQueryChange(query)
+                            browserViewModel.executeSearch(route.providerId, page = 1, append = false)
+                            navController.navigate(SearchRoute(route.providerId))
                         }
                     )
                 }

@@ -310,8 +310,16 @@ object DeepStreamExtractor {
             }
         }
 
-        // 4. Unescaped HTML & script payload scan (handles \/, \u002F, &amp;, relative URLs, JWPlayer/Video.js/HLS.js)
-        val unescaped = unescapeWebPayload(rawHtml)
+        // 4. Unescaped HTML, hex-decoded & Dean Edwards packed-JS script payload scan
+        val unpackedScripts = PackedJsUnpacker.unpackAll(rawHtml)
+        val combinedPayload = buildString {
+            append(rawHtml)
+            if (unpackedScripts.isNotEmpty()) {
+                append('\n')
+                unpackedScripts.forEach { append(it).append('\n') }
+            }
+        }
+        val unescaped = unescapeWebPayload(PackedJsUnpacker.decodeHexEscapes(combinedPayload))
         var scriptMatchesCount = 0
 
         ABSOLUTE_STREAM_REGEX.findAll(unescaped).take(24).forEachIndexed { idx, match ->
@@ -497,13 +505,33 @@ object DeepStreamExtractor {
             }
         }
 
-        // 6. Embedded player iframes, <embed>, <object>, and server-switcher links
+        // 6. Embedded player iframes, <embed>, <object>, server-switcher links & multi-hop redirect candidates
         embedCandidates.addAll(extractEmbedCandidates(document, unescaped, baseUrl))
+        val hopCandidates = PackedJsUnpacker.extractRedirectHopCandidates(document, unescaped, baseUrl)
+        hopCandidates.forEach { hop ->
+            if (looksLikePlayableStream(hop.url)) {
+                val fmt = classifyStreamFormat(hop.url)
+                streams.add(
+                    MediaStream(
+                        id = "hop_direct_${hop.url.hashCode()}",
+                        server = "${hop.label} (${fmt.name})",
+                        url = hop.url,
+                        quality = inferQualityFromUrl(hop.url),
+                        format = fmt,
+                        headers = defaultHeaders,
+                        subtitles = subtitles,
+                        sourceOrigin = "DECODED"
+                    )
+                )
+            } else if (!isBlockedEmbedUrl(hop.url)) {
+                embedCandidates.add(hop)
+            }
+        }
 
         if (streams.isNotEmpty()) {
-            traceNotes.add("Deep extractor found ${streams.distinctBy { it.url }.size} stream(s) on ${shortHost(baseUrl)} (scripts=$scriptMatchesCount, decoded=$decodedHits).")
+            traceNotes.add("Deep extractor found ${streams.distinctBy { it.url }.size} stream(s) on ${shortHost(baseUrl)} (scripts=$scriptMatchesCount, packed=${unpackedScripts.size}, decoded=$decodedHits).")
         } else {
-            traceNotes.add("No direct streams in markup/scripts on ${shortHost(baseUrl)}; discovered ${embedCandidates.distinctBy { it.url }.size} embed candidate(s).")
+            traceNotes.add("No direct streams in markup/scripts on ${shortHost(baseUrl)}; discovered ${embedCandidates.distinctBy { it.url }.size} embed/hop candidate(s).")
         }
 
         return DeepStreamExtractionResult(

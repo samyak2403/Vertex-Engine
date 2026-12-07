@@ -11,7 +11,8 @@ data class NormalizedUrl(
     val port: Int,
     val baseOrigin: String,
     val canonicalDomain: String,
-    val providerId: String
+    val providerId: String,
+    val requestUrl: String = normalizedUrl
 )
 
 object DomainNormalizer {
@@ -59,8 +60,13 @@ object DomainNormalizer {
             rawPath.isEmpty() || rawPath == "/" -> ""
             else -> rawPath.trimEnd('/')
         }
+        val preservedPath = when {
+            rawPath.isEmpty() || rawPath == "/" -> ""
+            else -> rawPath
+        }
         val querySuffix = uri.rawQuery?.takeIf { it.isNotBlank() }?.let { "?$it" }.orEmpty()
         val normalizedUrl = "$baseOrigin$normalizedPath$querySuffix"
+        val requestUrl = "$baseOrigin$preservedPath$querySuffix"
 
         val canonicalDomain = stripCommonSubdomain(asciiHost)
         val providerId = canonicalDomain
@@ -75,7 +81,8 @@ object DomainNormalizer {
             port = effectivePort,
             baseOrigin = baseOrigin,
             canonicalDomain = canonicalDomain,
-            providerId = providerId
+            providerId = providerId,
+            requestUrl = requestUrl
         )
     }
 
@@ -101,22 +108,48 @@ object DomainNormalizer {
             return null
         }
         return try {
-            val base = URI(baseUrl)
-            val resolved = base.resolve(cleaned)
+            val base = URI(sanitizeUriInput(baseUrl))
+            val sanitizedCandidate = sanitizeUriInput(cleaned)
+            val resolved = base.resolve(sanitizedCandidate).normalize()
             val scheme = resolved.scheme?.lowercase(Locale.ROOT) ?: return null
             if (scheme != "https" && scheme != "http") return null
-            URI(
-                scheme,
-                null,
-                resolved.host,
-                resolved.port,
-                resolved.path,
-                resolved.query,
-                null
-            ).toASCIIString()
+            val host = resolved.rawAuthority?.takeIf { it.isNotBlank() }
+                ?: resolved.host?.takeIf { it.isNotBlank() }
+                ?: return null
+            val asciiHost = try {
+                val h = resolved.host ?: host.substringBefore(':')
+                IDN.toASCII(h, IDN.ALLOW_UNASSIGNED).lowercase(Locale.ROOT)
+            } catch (_: Exception) {
+                (resolved.host ?: host).lowercase(Locale.ROOT)
+            }
+            val port = resolved.port
+            val isDefaultPort = (scheme == "https" && port == 443) || (scheme == "http" && port == 80)
+            val portSuffix = if (port == -1 || isDefaultPort) "" else ":$port"
+            val rawPath = resolved.rawPath.orEmpty()
+            val rawQuery = resolved.rawQuery?.takeIf { it.isNotEmpty() }?.let { "?$it" }.orEmpty()
+            "$scheme://$asciiHost$portSuffix$rawPath$rawQuery"
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun sanitizeUriInput(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        for (ch in raw) {
+            when (ch) {
+                ' ' -> sb.append("%20")
+                '|' -> sb.append("%7C")
+                '[' -> sb.append("%5B")
+                ']' -> sb.append("%5D")
+                '{' -> sb.append("%7B")
+                '}' -> sb.append("%7D")
+                '^' -> sb.append("%5E")
+                '`' -> sb.append("%60")
+                '\\' -> sb.append('/')
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     fun isSameOriginOrSubdomain(originHost: String, targetHost: String): Boolean {

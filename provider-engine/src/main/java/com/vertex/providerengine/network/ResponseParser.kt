@@ -99,9 +99,9 @@ object ResponseParser {
             ResponseMediaKind.HTML -> policy.maxHtmlBytes
             ResponseMediaKind.JSON -> policy.maxJsonBytes
             ResponseMediaKind.XML -> policy.maxHtmlBytes
-            ResponseMediaKind.M3U_PLAYLIST -> 1_572_864L // 1.5 MB M3U playlist cap
-            ResponseMediaKind.HLS_MANIFEST, ResponseMediaKind.DASH_MANIFEST -> 524_288L // 512 KB
-            ResponseMediaKind.TEXT -> 1_048_576L
+            ResponseMediaKind.M3U_PLAYLIST -> 4_194_304L // 4 MB M3U playlist cap
+            ResponseMediaKind.HLS_MANIFEST, ResponseMediaKind.DASH_MANIFEST -> 1_048_576L // 1 MB
+            ResponseMediaKind.TEXT -> 2_097_152L
             ResponseMediaKind.UNSUPPORTED -> 0L
         }
     }

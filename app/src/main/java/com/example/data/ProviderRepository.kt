@@ -111,6 +111,28 @@ class ProviderRepository(
         return imported
     }
 
+    suspend fun fetchManifestPreview(
+        manifestUrl: String,
+        allowHttp: Boolean = false
+    ): ProviderResult<com.vertex.providerengine.provider.ManifestImportPreview> {
+        return engine.manifestImporter.fetchManifestPreview(manifestUrl, allowHttp = allowHttp)
+    }
+
+    suspend fun importManifestEntry(
+        entry: com.vertex.providerengine.provider.ManifestProviderEntry,
+        allowHttp: Boolean = false
+    ): ProviderResult<ProviderConfig> {
+        val config = engine.manifestImporter.toProviderConfig(entry, allowHttp = allowHttp)
+            ?: return ProviderResult.failure(
+                code = ErrorCode.INVALID_URL,
+                message = "Provider '${entry.displayName}' does not declare a valid baseUrl in the manifest.",
+                source = entry.sourceManifestUrl
+            )
+        engine.configStore.save(config)
+        engine.registry.registerFromConfig(config)
+        return ProviderResult.ok(data = config, source = entry.sourceManifestUrl)
+    }
+
     suspend fun executeProviderTask(
         providerId: String,
         taskType: ProviderTaskType,
@@ -159,16 +181,21 @@ class ProviderRepository(
         engine.registry.unregister(providerId)
     }
 
-    suspend fun getCatalog(providerId: String): ProviderResult<List<CatalogItem>> {
+    suspend fun getCatalog(providerId: String, forceRefresh: Boolean = false): ProviderResult<List<CatalogItem>> {
         val provider = getOrRegisterProvider(providerId)
             ?: return ProviderResult.failure(ErrorCode.UNSUPPORTED_PROVIDER, "Provider '$providerId' not found.", providerId)
-        return provider.getCatalog()
+        return if (forceRefresh) provider.refreshCatalog() else provider.getCatalog()
     }
 
-    suspend fun getPosts(providerId: String, filter: String, page: Int): ProviderResult<PaginatedPosts> {
+    suspend fun getPosts(
+        providerId: String,
+        filter: String,
+        page: Int,
+        forceRefresh: Boolean = false
+    ): ProviderResult<PaginatedPosts> {
         val provider = getOrRegisterProvider(providerId)
             ?: return ProviderResult.failure(ErrorCode.UNSUPPORTED_PROVIDER, "Provider '$providerId' not found.", providerId)
-        return provider.getPosts(filter, page)
+        return provider.getPosts(filter, page, forceRefresh)
     }
 
     suspend fun search(providerId: String, query: String, page: Int): ProviderResult<PaginatedPosts> {
@@ -177,10 +204,14 @@ class ProviderRepository(
         return provider.search(query, page)
     }
 
-    suspend fun getMetadata(providerId: String, contentUrl: String): ProviderResult<MediaMetadata> {
+    suspend fun getMetadata(
+        providerId: String,
+        contentUrl: String,
+        fallbackTitle: String? = null
+    ): ProviderResult<MediaMetadata> {
         val provider = getOrRegisterProvider(providerId)
             ?: return ProviderResult.failure(ErrorCode.UNSUPPORTED_PROVIDER, "Provider '$providerId' not found.", contentUrl)
-        return provider.getMetadata(contentUrl)
+        return provider.getMetadata(contentUrl, fallbackTitle)
     }
 
     suspend fun getEpisodes(providerId: String, seasonUrl: String): ProviderResult<List<Episode>> {

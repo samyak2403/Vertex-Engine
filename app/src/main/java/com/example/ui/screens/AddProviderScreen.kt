@@ -19,21 +19,28 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.CloudDownload
+import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Radar
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -41,16 +48,19 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.components.StudioSectionHeader
 import com.example.ui.components.StudioTopBar
+import com.example.ui.components.StudioWarningBanner
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.TelemetryError
 import com.example.ui.theme.TelemetryVerified
 import com.example.viewmodel.DiscoveryUiState
 import com.vertex.providerengine.models.UserAgentProfile
 import com.vertex.providerengine.models.WebViewMode
+import com.vertex.providerengine.provider.ManifestProviderEntry
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -68,7 +78,11 @@ fun AddProviderScreen(
     onHeaderValueChange: (String) -> Unit,
     onAddHeader: () -> Unit,
     onRemoveHeader: (String) -> Unit,
-    onStartDiscovery: () -> Unit
+    onStartDiscovery: () -> Unit,
+    onManifestUrlChange: (String) -> Unit = {},
+    onFetchManifest: () -> Unit = {},
+    onImportManifestEntry: (ManifestProviderEntry) -> Unit = {},
+    onImportAllManifestEntries: () -> Unit = {}
 ) {
     Scaffold(
         topBar = {
@@ -172,6 +186,188 @@ fun AddProviderScreen(
                                 Icon(Icons.Default.Radar, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.size(8.dp))
                                 Text("Run Universal Discovery")
+                            }
+                        }
+                    }
+                }
+
+                // Vertex / GitHub Manifest URL Importer
+                item {
+                    Surface(
+                        shape = MaterialTheme.shapes.large,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            StudioSectionHeader(
+                                title = stringResource(R.string.manifest_import_title),
+                                trailing = "JSON / GITHUB"
+                            )
+
+                            OutlinedTextField(
+                                value = uiState.manifestUrlInput,
+                                onValueChange = onManifestUrlChange,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("manifest_url_input"),
+                                label = { Text("Manifest or GitHub Repo URL") },
+                                placeholder = { Text(stringResource(R.string.manifest_import_hint)) },
+                                leadingIcon = { Icon(Icons.Default.CloudDownload, contentDescription = null) },
+                                singleLine = true,
+                                textStyle = MaterialTheme.typography.bodyMedium.copy(fontFamily = MonoFontFamily),
+                                keyboardOptions = KeyboardOptions(
+                                    keyboardType = KeyboardType.Uri,
+                                    imeAction = ImeAction.Go
+                                ),
+                                keyboardActions = KeyboardActions(
+                                    onGo = { if (uiState.manifestUrlInput.isNotBlank()) onFetchManifest() }
+                                )
+                            )
+
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                OutlinedButton(
+                                    onClick = onFetchManifest,
+                                    enabled = uiState.manifestUrlInput.isNotBlank() && !uiState.isLoadingManifest,
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("fetch_manifest_button")
+                                ) {
+                                    if (uiState.isLoadingManifest) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            strokeWidth = 2.dp
+                                        )
+                                    } else {
+                                        Icon(
+                                            Icons.Default.CloudDownload,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Spacer(Modifier.size(8.dp))
+                                    Text(stringResource(R.string.manifest_fetch_action))
+                                }
+
+                                val readyCount = uiState.manifestPreview?.entries?.count {
+                                    !it.baseUrl.isNullOrBlank() || it.bundledConfig != null
+                                } ?: 0
+                                if (readyCount > 1) {
+                                    Button(
+                                        onClick = onImportAllManifestEntries,
+                                        modifier = Modifier.testTag("import_all_manifest_button")
+                                    ) {
+                                        Icon(
+                                            Icons.Default.DownloadDone,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(Modifier.size(6.dp))
+                                        Text(stringResource(R.string.manifest_import_all, readyCount))
+                                    }
+                                }
+                            }
+
+                            uiState.manifestError?.let { err ->
+                                StudioWarningBanner(message = err, isError = true)
+                            }
+
+                            uiState.manifestStatusMessage?.let { status ->
+                                Text(
+                                    text = status,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = TelemetryVerified
+                                )
+                            }
+
+                            uiState.manifestPreview?.let { preview ->
+                                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text(
+                                        text = "Source: ${preview.resolvedManifestUrl}",
+                                        style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    preview.entries.take(20).forEach { entry ->
+                                        val isImported = entry.id in uiState.importedManifestIds
+                                        val hasDirectTarget = !entry.baseUrl.isNullOrBlank() || entry.bundledConfig != null
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .padding(end = 8.dp),
+                                                verticalArrangement = Arrangement.spacedBy(2.dp)
+                                            ) {
+                                                Text(
+                                                    text = entry.displayName,
+                                                    style = MaterialTheme.typography.titleSmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                                Text(
+                                                    text = entry.baseUrl ?: "${entry.type} • ${entry.value}",
+                                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            if (isImported) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.CheckCircle,
+                                                        contentDescription = "Imported",
+                                                        tint = TelemetryVerified,
+                                                        modifier = Modifier.size(18.dp)
+                                                    )
+                                                    Text(
+                                                        text = "Added",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        color = TelemetryVerified
+                                                    )
+                                                }
+                                            } else if (hasDirectTarget) {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                    entry.baseUrl?.let { url ->
+                                                        TextButton(
+                                                            onClick = { onUrlChange(url) },
+                                                            modifier = Modifier.testTag("use_manifest_url_${entry.id}")
+                                                        ) {
+                                                            Text("Inspect")
+                                                        }
+                                                    }
+                                                    OutlinedButton(
+                                                        onClick = { onImportManifestEntry(entry) },
+                                                        modifier = Modifier.testTag("import_manifest_${entry.id}")
+                                                    ) {
+                                                        Text(stringResource(R.string.manifest_import_provider))
+                                                    }
+                                                }
+                                            } else {
+                                                Text(
+                                                    text = "Metadata only",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

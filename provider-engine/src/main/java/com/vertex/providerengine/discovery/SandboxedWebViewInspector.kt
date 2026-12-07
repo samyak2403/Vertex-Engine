@@ -41,7 +41,9 @@ data class SpaRenderResult(
     val observedManifestUrls: List<String> = emptyList(),
     val observedMediaRequests: List<ObservedMediaRequest> = emptyList(),
     val discoveredEmbedUrls: List<String> = emptyList(),
-    val blockedRequestsCount: Int = 0
+    val blockedRequestsCount: Int = 0,
+    val finalUrl: String? = null,
+    val cookieHeader: String? = null
 )
 
 /**
@@ -199,11 +201,28 @@ class AndroidSandboxedWebViewRenderer(
 
             if (!pageLoaded) return@withContext null
 
-            // Allow hydration + lazy JS player initialization (exits early if stream is sniffed)
-            val maxWaitSteps = 6
+            // Allow hydration + JS challenge settlement (up to ~4.5s if interstitial detected)
+            var renderedDom: String? = null
+            val maxWaitSteps = 8
             for (step in 0 until maxWaitSteps) {
-                delay(450L)
+                delay(500L)
                 if (observedMediaMap.isNotEmpty() && step >= 2) break
+                if (step >= 2) {
+                    val sample = withTimeoutOrNull(1_500L) {
+                        suspendCancellableCoroutine<String?> { cont ->
+                            webView.evaluateJavascript("(function(){return document.documentElement ? document.documentElement.outerHTML : '';})()") { rawResult ->
+                                if (cont.isActive) cont.resume(decodeEvaluateJsString(rawResult))
+                            }
+                        }
+                    }
+                    if (!sample.isNullOrBlank()) {
+                        renderedDom = sample
+                        val stillChallenge = com.vertex.providerengine.network.RequestManager.isLikelyChallengePage(sample)
+                        if (!stillChallenge && sample.length > 1_200) {
+                            break
+                        }
+                    }
+                }
             }
 
             // Read-only DOM + Resource Timing probe for video/source/iframe/JS-loaded streams
@@ -227,15 +246,24 @@ class AndroidSandboxedWebViewRenderer(
                 )
             }
 
-            val renderedDom = withTimeoutOrNull(2_500L) {
-                suspendCancellableCoroutine<String?> { cont ->
-                    webView.evaluateJavascript("(function(){return document.documentElement ? document.documentElement.outerHTML : '';})()") { rawResult ->
-                        val unescaped = decodeEvaluateJsString(rawResult)
-                        if (cont.isActive) {
-                            cont.resume(unescaped)
+            if (renderedDom.isNullOrBlank()) {
+                renderedDom = withTimeoutOrNull(2_500L) {
+                    suspendCancellableCoroutine<String?> { cont ->
+                        webView.evaluateJavascript("(function(){return document.documentElement ? document.documentElement.outerHTML : '';})()") { rawResult ->
+                            val unescaped = decodeEvaluateJsString(rawResult)
+                            if (cont.isActive) {
+                                cont.resume(unescaped)
+                            }
                         }
                     }
                 }
+            }
+
+            val resolvedFinalUrl = webView.url?.takeIf { it.startsWith("http") } ?: normalizedPageUrl
+            val cookieHeader = try {
+                CookieManager.getInstance().getCookie(resolvedFinalUrl)
+            } catch (_: Exception) {
+                null
             }
 
             val mediaRequests = observedMediaMap.values.toList().take(20)
@@ -247,7 +275,9 @@ class AndroidSandboxedWebViewRenderer(
                 observedManifestUrls = mediaRequests.map { it.url },
                 observedMediaRequests = mediaRequests,
                 discoveredEmbedUrls = discoveredEmbeds.toList().take(10),
-                blockedRequestsCount = blockedCount
+                blockedRequestsCount = blockedCount,
+                finalUrl = resolvedFinalUrl,
+                cookieHeader = cookieHeader
             )
         } catch (_: Exception) {
             null

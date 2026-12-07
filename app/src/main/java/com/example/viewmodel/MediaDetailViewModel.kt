@@ -5,10 +5,12 @@ import androidx.lifecycle.viewModelScope
 import com.example.data.ProviderRepository
 import com.vertex.providerengine.models.Episode
 import com.vertex.providerengine.models.MediaMetadata
+import com.vertex.providerengine.models.MediaPost
 import com.vertex.providerengine.models.MediaStream
 import com.vertex.providerengine.models.StreamFormat
 import com.vertex.providerengine.models.UserAgentProfile
 import com.vertex.providerengine.parser.DeepStreamExtractor
+import com.vertex.providerengine.parser.UniversalCategoryExtractor
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,6 +26,9 @@ data class MediaDetailUiState(
     val isLoadingMetadata: Boolean = false,
     val metadata: MediaMetadata? = null,
     val metadataError: String? = null,
+    val isCategoryListing: Boolean = false,
+    val listingPosts: List<MediaPost> = emptyList(),
+    val showRawMetadataOverride: Boolean = false,
     val isLoadingEpisodes: Boolean = false,
     val episodes: List<Episode> = emptyList(),
     val selectedSeasonNumber: Int? = null,
@@ -52,22 +57,56 @@ class MediaDetailViewModel(
     private val _uiState = MutableStateFlow(MediaDetailUiState())
     val uiState: StateFlow<MediaDetailUiState> = _uiState.asStateFlow()
 
-    fun loadMetadata(providerId: String, contentUrl: String) {
+    private var lastMetadataProviderId: String = ""
+    private var lastMetadataUrl: String = ""
+    private var lastMetadataFallbackTitle: String = ""
+
+    fun loadMetadata(providerId: String, contentUrl: String, fallbackTitle: String = "") {
+        lastMetadataProviderId = providerId
+        lastMetadataUrl = contentUrl
+        lastMetadataFallbackTitle = fallbackTitle
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isLoadingMetadata = true,
                     metadata = null,
-                    metadataError = null
+                    metadataError = null,
+                    isCategoryListing = false,
+                    listingPosts = emptyList(),
+                    showRawMetadataOverride = false
                 )
             }
-            val result = repository.getMetadata(providerId, contentUrl)
+            val result = repository.getMetadata(
+                providerId = providerId,
+                contentUrl = contentUrl,
+                fallbackTitle = fallbackTitle.takeIf { it.isNotBlank() }
+            )
             if (result.success && result.data != null) {
                 val meta = result.data!!
+                val effectiveUrl = meta.sourceUrl ?: contentUrl
+                var resolvedListing = meta.listingPosts
+                var detectedListing = meta.isCategoryListing && resolvedListing.isNotEmpty()
+
+                // Secondary safety net: if URL looks like a category/listing (e.g. /cat/30) and has no streams,
+                // run getPosts (which also engages WebView SPA fallback) to recover all videos inside it.
+                val looksLikeCategory = UniversalCategoryExtractor.looksLikeCategoryUrl(effectiveUrl, meta.title) ||
+                    UniversalCategoryExtractor.looksLikeCategoryDirectoryPage(effectiveUrl)
+                if (!detectedListing && looksLikeCategory && meta.discoveredStreams.isEmpty()) {
+                    val postsRes = repository.getPosts(providerId, effectiveUrl, page = 1, forceRefresh = false)
+                    val recovered = postsRes.data?.items.orEmpty()
+                        .filterNot { it.contentUrl.trimEnd('/').equals(effectiveUrl.trimEnd('/'), ignoreCase = true) }
+                    if (recovered.isNotEmpty()) {
+                        resolvedListing = recovered
+                        detectedListing = true
+                    }
+                }
+
                 _uiState.update {
                     it.copy(
                         isLoadingMetadata = false,
                         metadata = meta,
+                        isCategoryListing = detectedListing,
+                        listingPosts = resolvedListing,
                         streams = meta.discoveredStreams,
                         selectedStream = meta.discoveredStreams.firstOrNull { s ->
                             DeepStreamExtractor.isPlayableDirectFormat(s.format)
@@ -75,6 +114,22 @@ class MediaDetailViewModel(
                     )
                 }
             } else {
+                // Even if metadata failed on a category URL, try fetching posts directly
+                if (UniversalCategoryExtractor.looksLikeCategoryUrl(contentUrl)) {
+                    val postsRes = repository.getPosts(providerId, contentUrl, page = 1, forceRefresh = false)
+                    val recovered = postsRes.data?.items.orEmpty()
+                    if (recovered.isNotEmpty()) {
+                        _uiState.update {
+                            it.copy(
+                                isLoadingMetadata = false,
+                                isCategoryListing = true,
+                                listingPosts = recovered,
+                                metadataError = null
+                            )
+                        }
+                        return@launch
+                    }
+                }
                 _uiState.update {
                     it.copy(
                         isLoadingMetadata = false,
@@ -83,6 +138,16 @@ class MediaDetailViewModel(
                 }
             }
         }
+    }
+
+    fun retryMetadata() {
+        if (lastMetadataProviderId.isNotBlank() && lastMetadataUrl.isNotBlank()) {
+            loadMetadata(lastMetadataProviderId, lastMetadataUrl, lastMetadataFallbackTitle)
+        }
+    }
+
+    fun toggleRawMetadataOverride() {
+        _uiState.update { it.copy(showRawMetadataOverride = !it.showRawMetadataOverride) }
     }
 
     fun loadEpisodes(providerId: String, seasonUrl: String) {

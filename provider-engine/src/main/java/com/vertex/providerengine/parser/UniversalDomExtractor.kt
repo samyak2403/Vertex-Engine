@@ -16,19 +16,41 @@ data class DomClusterExtractionResult(
 )
 
 /**
- * Universal structural DOM extractor:
+ * Universal structural DOM extractor tuned for real-world media and streaming websites:
  * 1. Applies user-configured CSS selector rules if provided.
- * 2. Detects repeating sibling card containers in arbitrary websites without relying on fixed class names.
- * 3. Extracts lazy-loaded images (src, data-src, data-original, srcset, picture, style background-image).
- * 4. Falls back to meaningful content link extraction so any public website produces browsable items.
+ * 2. Excludes navigation, header, footer, and pagination chrome when scoring media card grids.
+ * 3. Prioritizes real lazy-loaded poster attributes (data-src, data-original, data-bg, srcset)
+ *    ahead of placeholder src thumbnails.
+ * 4. Ranks image-backed media cards first and falls back to meaningful content links.
  */
 object UniversalDomExtractor {
 
     private val BOILERPLATE_LINK_WORDS = setOf(
-        "login", "log in", "sign in", "signin", "sign up", "signup", "register",
-        "privacy", "privacy policy", "terms", "terms of use", "cookie", "cookies",
-        "contact", "contact us", "about", "about us", "help", "faq", "careers",
-        "advertise", "dmca", "legal", "feedback", "settings", "account", "skip to content"
+        "home", "menu", "search", "more", "view all", "see all", "show more", "load more",
+        "next", "previous", "prev", "last", "first", "top", "back to top", "back",
+        "login", "log in", "sign in", "signin", "sign up", "signup", "register", "logout",
+        "privacy", "privacy policy", "terms", "terms of use", "terms of service", "cookie", "cookies",
+        "contact", "contact us", "about", "about us", "help", "faq", "careers", "support",
+        "advertise", "dmca", "legal", "feedback", "settings", "account", "profile", "my list",
+        "watchlist", "bookmark", "bookmarks", "skip to content", "share", "download app",
+        "subscribe", "donate", "request", "report", "discord", "telegram", "twitter",
+        "facebook", "instagram", "youtube", "tiktok", "reddit", "rss", "sitemap"
+    )
+
+    private val CHROME_ANCESTOR_TAGS = setOf("header", "nav", "footer")
+
+    private val CHROME_ROLE_VALUES = setOf("navigation", "banner", "contentinfo")
+
+    private val CHROME_CLASS_TOKENS = listOf(
+        "navbar", "nav-bar", "topbar", "top-bar", "site-header", "main-header",
+        "site-footer", "main-footer", "footer-menu", "footer-links", "breadcrumb",
+        "pagination", "pager", "cookie-banner", "social-links"
+    )
+
+    private val PLACEHOLDER_IMAGE_TOKENS = listOf(
+        "blank.gif", "spacer.", "placeholder", "loading.", "loader.", "spinner.",
+        "pixel.gif", "pixel.png", "1x1", "transparent.", "no-image", "noimage",
+        "default-thumb", "data:image/gif", "data:image/svg", "data:image/png;base64,ivbor"
     )
 
     private val CSS_BG_URL_REGEX = Regex("""url\(['"]?([^'")]+)['"]?\)""", RegexOption.IGNORE_CASE)
@@ -60,15 +82,16 @@ object UniversalDomExtractor {
         val posts = mutableListOf<MediaPost>()
         var winningSelector: String? = null
 
-        // 2. Score parent containers that hold 3+ repeating child card structures
+        // 2. Score content-area parent containers that hold 3+ repeating child card structures
         val candidateParents = document.select("main *, section, div, ul, ol")
         var bestClusterPosts = emptyList<MediaPost>()
+        var currentBestScore = 0
 
         for (parent in candidateParents) {
+            if (isInsideChromeOrNav(parent)) continue
             val children = parent.children()
-            if (children.size < 3 || children.size > 120) continue
+            if (children.size < 3 || children.size > 160) continue
 
-            // Group children by tag name
             val dominantTag = children.groupingBy { it.tagName() }.eachCount().maxByOrNull { it.value }
             if (dominantTag == null || dominantTag.value < 3) continue
 
@@ -77,35 +100,35 @@ object UniversalDomExtractor {
                 extractCardFromElement(child, baseUrl, baseHost, idx)
             }.distinctBy { it.contentUrl }
 
-            // Favor clusters where items have images or multi-word titles
+            if (extractedFromCluster.size < 3) continue
+
+            // Strongly favor real media grids (cards with posters, headings, release years, descriptions)
             val qualityScore = extractedFromCluster.sumOf { post ->
                 var score = 1
-                if (!post.imageUrl.isNullOrBlank()) score += 3
-                if (!post.description.isNullOrBlank()) score += 1
-                if (post.title.length >= 8) score += 1
-                score
-            }
-            val currentBestScore = bestClusterPosts.sumOf { post ->
-                var score = 1
-                if (!post.imageUrl.isNullOrBlank()) score += 3
-                if (!post.description.isNullOrBlank()) score += 1
-                if (post.title.length >= 8) score += 1
+                if (!post.imageUrl.isNullOrBlank()) score += 6
+                if (!post.description.isNullOrBlank()) score += 2
+                if (post.releaseYear != null) score += 2
+                if (post.title.length >= 6) score += 1
+                if (post.contentType != ContentType.UNKNOWN) score += 2
                 score
             }
 
-            if (extractedFromCluster.size >= 3 && qualityScore > currentBestScore) {
+            if (qualityScore > currentBestScore) {
                 bestClusterPosts = extractedFromCluster
+                currentBestScore = qualityScore
                 winningSelector = buildReadableSelector(parent, dominantTag.key)
             }
         }
 
         posts.addAll(bestClusterPosts)
 
-        // 3. Also scan all visual media cards anywhere on page (anchors wrapping images or headings)
+        // 3. Scan visual media cards across streaming/CMS layouts (excluding header/nav/footer chrome)
         val visualCards = document.select(
-            "article, [class*=card i], [class*=item i], [class*=movie i], [class*=video i], [class*=show i], [class*=post i], [class*=grid i] > *, a[href]:has(img)"
+            "article, [class~=(?i)(card|item|movie|film|video|show|series|anime|drama|poster|thumb|episode|channel|post|media|categor|genre)], " +
+                "[class~=(?i)grid] > *, .swiper-slide, .owl-item, a[href]:has(img)"
         )
         visualCards.forEachIndexed { idx, el ->
+            if (isInsideChromeOrNav(el)) return@forEachIndexed
             extractCardFromElement(el, baseUrl, baseHost, posts.size + idx)?.let { posts.add(it) }
         }
 
@@ -116,8 +139,21 @@ object UniversalDomExtractor {
             posts.addAll(linkPosts)
         }
 
+        // Prioritize poster-backed media cards over plain text links
+        val rankedPosts = posts
+            .distinctBy { it.contentUrl }
+            .sortedByDescending { post ->
+                var rank = 0
+                if (!post.imageUrl.isNullOrBlank()) rank += 10
+                if (post.contentType != ContentType.UNKNOWN) rank += 3
+                if (post.releaseYear != null) rank += 2
+                if (!post.description.isNullOrBlank()) rank += 1
+                rank
+            }
+            .take(80)
+
         return DomClusterExtractionResult(
-            posts = posts.distinctBy { it.contentUrl }.take(80),
+            posts = rankedPosts,
             usedCustomSelectors = false,
             detectedClusterSelector = winningSelector
         )
@@ -158,7 +194,7 @@ object UniversalDomExtractor {
                 val titleEl = if (rules.titleSelector.isNotBlank()) {
                     container.selectFirst(rules.titleSelector.trim())
                 } else {
-                    container.selectFirst("h1, h2, h3, h4, [class*=title i]")
+                    container.selectFirst("h1, h2, h3, h4, [class~=(?i)(title|name)]")
                 }
 
                 val title = titleEl?.text()?.trim()?.takeIf { it.isNotEmpty() }
@@ -170,16 +206,18 @@ object UniversalDomExtractor {
                 val imgEl = if (rules.imageSelector.isNotBlank()) {
                     container.selectFirst(rules.imageSelector.trim())
                 } else {
-                    container.selectFirst("img, picture source, [style*=background-image]")
+                    container.selectFirst("img, picture source, [data-bg], [data-poster], [style*=background-image]")
                 }
                 val imageUrl = extractImageFromElement(imgEl ?: container, baseUrl)
 
                 val desc = if (rules.descriptionSelector.isNotBlank()) {
                     container.selectFirst(rules.descriptionSelector.trim())?.text()?.trim()
                 } else {
-                    container.selectFirst("p, [class*=desc i], [class*=summary i]")?.text()?.trim()
+                    container.selectFirst("p, [class~=(?i)(desc|summary)]")?.text()?.trim()
                 }
 
+                val isCategory = classifyAsCategoryCard(resolvedUrl, title, container, baseUrl)
+                val inferredType = if (isCategory) ContentType.CATEGORY else inferContentTypeFromUrlAndText(resolvedUrl, title)
                 posts.add(
                     MediaPost(
                         id = "custom_css_${resolvedUrl.hashCode()}_$idx",
@@ -187,7 +225,9 @@ object UniversalDomExtractor {
                         description = desc?.takeIf { it.isNotEmpty() && it != title },
                         imageUrl = imageUrl,
                         contentUrl = resolvedUrl,
-                        contentType = inferContentTypeFromUrlAndText(resolvedUrl, title)
+                        contentType = inferredType,
+                        isCategory = isCategory,
+                        itemCount = if (isCategory) extractCountBadge(container) else null
                     )
                 )
             }
@@ -216,6 +256,9 @@ object UniversalDomExtractor {
         }
 
         val rawHref = anchor.attr("href").trim()
+        if (rawHref.isEmpty() || rawHref == "#" || rawHref.startsWith("javascript:", ignoreCase = true)) {
+            return null
+        }
         val resolvedUrl = DomainNormalizer.resolveRelativeUrl(baseUrl, rawHref) ?: return null
         if (resolvedUrl == baseUrl || resolvedUrl == "$baseUrl/") return null
 
@@ -231,20 +274,26 @@ object UniversalDomExtractor {
         }
 
         val imageUrl = extractImageFromElement(element, baseUrl)
-        val headingText = element.selectFirst("h1, h2, h3, h4, h5, [class*=title i], [class*=name i], [itemprop=name]")
+        val headingText = element.selectFirst("h1, h2, h3, h4, h5, [class~=(?i)(title|name)], [itemprop=name]")
             ?.text()?.trim()?.takeIf { it.length in 2..150 }
-        val imgAlt = element.selectFirst("img[alt]")?.attr("alt")?.trim()?.takeIf { it.length in 2..150 }
         val anchorTitle = anchor.attr("title").trim().takeIf { it.length in 2..150 }
+            ?: anchor.attr("data-title").trim().takeIf { it.length in 2..150 }
             ?: anchor.attr("aria-label").trim().takeIf { it.length in 2..150 }
+        val imgAlt = element.selectFirst("img[alt], img[title]")?.let { img ->
+            img.attr("alt").trim().takeIf { it.length in 2..150 }
+                ?: img.attr("title").trim().takeIf { it.length in 2..150 }
+        }
         val anchorText = anchor.text().trim().takeIf { it.length in 3..130 }
 
         val title = headingText ?: anchorTitle ?: imgAlt ?: anchorText ?: return null
-        if (title.lowercase(Locale.ROOT) in BOILERPLATE_LINK_WORDS) return null
+        if (isBoilerplateTitle(title)) return null
 
-        val description = element.selectFirst("p, [class*=desc i], [class*=synopsis i], [itemprop=description]")
+        val description = element.selectFirst("p, [class~=(?i)(desc|synopsis)], [itemprop=description]")
             ?.text()?.trim()?.takeIf { it.length in 6..400 && it != title }
 
         val yearMatch = Regex("""\b(19[5-9]\d|20[0-2]\d)\b""").find(element.text())?.value?.toIntOrNull()
+        val isCategory = classifyAsCategoryCard(resolvedUrl, title, element, baseUrl)
+        val inferredType = if (isCategory) ContentType.CATEGORY else inferContentTypeFromUrlAndText(resolvedUrl, title)
 
         return MediaPost(
             id = "dom_${resolvedUrl.hashCode()}_$index",
@@ -252,8 +301,10 @@ object UniversalDomExtractor {
             description = description,
             imageUrl = imageUrl,
             contentUrl = resolvedUrl,
-            releaseYear = yearMatch,
-            contentType = inferContentTypeFromUrlAndText(resolvedUrl, title)
+            releaseYear = if (isCategory) null else yearMatch,
+            contentType = inferredType,
+            isCategory = isCategory,
+            itemCount = if (isCategory) extractCountBadge(element) else null
         )
     }
 
@@ -264,9 +315,10 @@ object UniversalDomExtractor {
     ): List<MediaPost> {
         val results = mutableListOf<MediaPost>()
         document.select("main a[href], article a[href], body a[href]").forEachIndexed { idx, anchor ->
+            if (isInsideChromeOrNav(anchor)) return@forEachIndexed
             val text = anchor.text().trim().ifEmpty { anchor.attr("title").trim() }
             if (text.length !in 4..120) return@forEachIndexed
-            if (text.lowercase(Locale.ROOT) in BOILERPLATE_LINK_WORDS) return@forEachIndexed
+            if (isBoilerplateTitle(text)) return@forEachIndexed
 
             val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, anchor.attr("href")) ?: return@forEachIndexed
             if (resolved == baseUrl || resolved == "$baseUrl/") return@forEachIndexed
@@ -280,20 +332,23 @@ object UniversalDomExtractor {
                 return@forEachIndexed
             }
 
-            // Require a non-root path segment
             val path = resolved.substringAfter(norm.baseOrigin).trim('/')
             if (path.length < 2) return@forEachIndexed
 
             val imgUrl = extractImageFromElement(anchor, baseUrl)
                 ?: anchor.parent()?.let { extractImageFromElement(it, baseUrl) }
 
+            val isCategory = classifyAsCategoryCard(resolved, text, anchor, baseUrl)
+            val inferredType = if (isCategory) ContentType.CATEGORY else inferContentTypeFromUrlAndText(resolved, text)
             results.add(
                 MediaPost(
                     id = "link_${resolved.hashCode()}_$idx",
                     title = text,
                     imageUrl = imgUrl,
                     contentUrl = resolved,
-                    contentType = inferContentTypeFromUrlAndText(resolved, text)
+                    contentType = inferredType,
+                    isCategory = isCategory,
+                    itemCount = if (isCategory) extractCountBadge(anchor) else null
                 )
             )
         }
@@ -308,28 +363,46 @@ object UniversalDomExtractor {
         }
 
         if (img != null) {
-            val candidates = listOf(
-                img.attr("src"),
+            // Prioritize lazy-loaded real poster attributes ahead of placeholder src values
+            val lazyCandidates = listOf(
                 img.attr("data-src"),
                 img.attr("data-original"),
                 img.attr("data-lazy-src"),
+                img.attr("data-ll-src"),
+                img.attr("data-poster"),
+                img.attr("data-thumb"),
                 img.attr("data-url"),
+                extractFirstSrcsetUrl(img.attr("data-srcset")),
                 extractFirstSrcsetUrl(img.attr("srcset")),
-                extractFirstSrcsetUrl(img.attr("data-srcset"))
+                img.attr("src")
             )
-            for (raw in candidates) {
+            for (raw in lazyCandidates) {
                 val clean = raw.trim()
-                if (clean.isNotEmpty() && !clean.startsWith("data:image/gif") && !clean.startsWith("data:image/svg")) {
+                if (clean.isNotEmpty() && !isPlaceholderImageUrl(clean)) {
                     DomainNormalizer.resolveRelativeUrl(baseUrl, clean)?.let { return it }
                 }
             }
         }
 
-        val sourceEl = element.selectFirst("picture source[srcset]")
+        val sourceEl = element.selectFirst("picture source[data-srcset], picture source[srcset]")
         if (sourceEl != null) {
-            val first = extractFirstSrcsetUrl(sourceEl.attr("srcset"))
-            if (first.isNotEmpty()) {
+            val first = extractFirstSrcsetUrl(sourceEl.attr("data-srcset").ifBlank { sourceEl.attr("srcset") })
+            if (first.isNotEmpty() && !isPlaceholderImageUrl(first)) {
                 DomainNormalizer.resolveRelativeUrl(baseUrl, first)?.let { return it }
+            }
+        }
+
+        // Check data-bg / data-background / data-poster attributes on card or child wrapper
+        val bgAttrEl = element.takeIf {
+            it.hasAttr("data-bg") || it.hasAttr("data-background") || it.hasAttr("data-poster")
+        } ?: element.selectFirst("[data-bg], [data-background], [data-poster]")
+        if (bgAttrEl != null) {
+            val rawBg = bgAttrEl.attr("data-bg")
+                .ifBlank { bgAttrEl.attr("data-background") }
+                .ifBlank { bgAttrEl.attr("data-poster") }
+                .trim()
+            if (rawBg.isNotEmpty() && !isPlaceholderImageUrl(rawBg)) {
+                DomainNormalizer.resolveRelativeUrl(baseUrl, rawBg)?.let { return it }
             }
         }
 
@@ -342,7 +415,7 @@ object UniversalDomExtractor {
         if (styled != null) {
             val match = CSS_BG_URL_REGEX.find(styled.attr("style"))
             val bgUrl = match?.groupValues?.get(1)?.trim()
-            if (!bgUrl.isNullOrBlank()) {
+            if (!bgUrl.isNullOrBlank() && !isPlaceholderImageUrl(bgUrl)) {
                 DomainNormalizer.resolveRelativeUrl(baseUrl, bgUrl)?.let { return it }
             }
         }
@@ -350,17 +423,94 @@ object UniversalDomExtractor {
         return null
     }
 
+    private fun isInsideChromeOrNav(element: Element): Boolean {
+        var current: Element? = element
+        while (current != null) {
+            val tag = current.tagName().lowercase(Locale.ROOT)
+            if (tag in CHROME_ANCESTOR_TAGS) return true
+            val role = current.attr("role").lowercase(Locale.ROOT)
+            if (role in CHROME_ROLE_VALUES) return true
+            val clsAndId = "${current.className()} ${current.id()}".lowercase(Locale.ROOT)
+            if (CHROME_CLASS_TOKENS.any { clsAndId.contains(it) }) return true
+            current = current.parent()
+        }
+        return false
+    }
+
+    private fun isBoilerplateTitle(title: String): Boolean {
+        val lower = title.trim().lowercase(Locale.ROOT)
+        if (lower in BOILERPLATE_LINK_WORDS) return true
+        // Reject pure numeric pagination buttons ("1", "2", "»")
+        if (lower.all { it.isDigit() || it in setOf('«', '»', '‹', '›', '>', '<', '.', ' ') }) return true
+        return false
+    }
+
+    private fun isPlaceholderImageUrl(url: String): Boolean {
+        val lower = url.lowercase(Locale.ROOT)
+        return PLACEHOLDER_IMAGE_TOKENS.any { lower.contains(it) }
+    }
+
     private fun extractFirstSrcsetUrl(srcset: String): String {
         if (srcset.isBlank()) return ""
         return srcset.substringBefore(',').trim().substringBefore(' ').trim()
     }
 
+    private fun classifyAsCategoryCard(
+        resolvedUrl: String,
+        title: String,
+        element: Element,
+        pageBaseUrl: String
+    ): Boolean {
+        if (UniversalCategoryExtractor.looksLikeCategoryUrl(resolvedUrl, title)) return true
+
+        val lowerUrl = resolvedUrl.lowercase(Locale.ROOT)
+        val hasExplicitPlaySignal = listOf("/watch/", "/play/", "/embed/", "/episode/", "/ep/", "/video/").any {
+            lowerUrl.contains(it)
+        }
+        if (hasExplicitPlaySignal) return false
+
+        // Check DOM classes on the card or its immediate container (e.g. .category-card, .cat-item, .genre-box)
+        val selfAndParentClasses = buildString {
+            append(element.className()).append(' ').append(element.id()).append(' ')
+            element.parent()?.let { p -> append(p.className()).append(' ').append(p.id()).append(' ') }
+            element.parent()?.parent()?.let { gp -> append(gp.className()).append(' ').append(gp.id()) }
+        }.lowercase(Locale.ROOT)
+        if (listOf("category-card", "cat-card", "cat-item", "cat_item", "category-item", "categories-list", "genre-card", "genre-item", "tag-card", "channel-card")
+                .any { selfAndParentClasses.contains(it) }
+        ) {
+            return true
+        }
+
+        // If the page itself is a Categories directory (e.g. /categories, /genres) and card links to a short slug
+        if (UniversalCategoryExtractor.looksLikeCategoryDirectoryPage(pageBaseUrl)) {
+            val pathSegments = try {
+                java.net.URI(resolvedUrl).path.orEmpty().trim('/').split('/').filter { it.isNotBlank() }
+            } catch (_: Exception) {
+                emptyList()
+            }
+            if (pathSegments.size in 1..2 && title.length <= 42) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun extractCountBadge(element: Element): Int? {
+        val badgeText = element.selectFirst("[class~=(?i)(count|badge|total|num|videos)], small")?.text()
+            ?: return null
+        val digits = Regex("""\b(\d{1,6})\b""").find(badgeText)?.groupValues?.getOrNull(1)
+        return digits?.toIntOrNull()?.takeIf { it > 0 }
+    }
+
     private fun inferContentTypeFromUrlAndText(url: String, title: String): ContentType {
+        if (UniversalCategoryExtractor.looksLikeCategoryUrl(url, title)) {
+            return ContentType.CATEGORY
+        }
         val lower = "$url $title".lowercase(Locale.ROOT)
         return when {
             lower.contains("/movie") || lower.contains("/film") -> ContentType.MOVIE
-            lower.contains("/show") || lower.contains("/series") || lower.contains("/tv") || lower.contains("season") -> ContentType.SERIES
-            lower.contains("/episode") || lower.contains("ep-") -> ContentType.EPISODE
+            lower.contains("/show") || lower.contains("/series") || lower.contains("/tv") || lower.contains("/anime") || lower.contains("season") -> ContentType.SERIES
+            lower.contains("/episode") || lower.contains("ep-") || lower.contains("/ep/") -> ContentType.EPISODE
             lower.contains("/live") || lower.contains("stream") -> ContentType.LIVE
             lower.contains("/video") || lower.contains("/watch") || lower.contains("/clip") -> ContentType.VIDEO
             lower.contains("/blog") || lower.contains("/news") || lower.contains("/article") || lower.contains("/post") -> ContentType.ARTICLE

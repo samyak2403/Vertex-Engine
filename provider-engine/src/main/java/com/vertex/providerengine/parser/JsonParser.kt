@@ -225,16 +225,32 @@ object JsonParser {
 
         val title = obj.firstStringOrRendered(*titleKeys) ?: return null
 
-        val urlKeys = buildList {
+        val explicitUrlKeys = buildList {
             if (customRules.jsonUrlKey.isNotBlank()) add(customRules.jsonUrlKey.trim())
-            addAll(listOf("url", "contentUrl", "link", "href", "webUrl", "shareUrl", "permalink", "canonicalUrl", "slug", "path"))
+            addAll(listOf("url", "contentUrl", "link", "href", "webUrl", "shareUrl", "permalink", "canonicalUrl", "path", "route"))
         }.toTypedArray()
 
-        val rawUrl = obj.firstStringOrRendered(*urlKeys) ?: return null
-        val resolvedUrl = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://") || rawUrl.startsWith("/")) {
-            DomainNormalizer.resolveRelativeUrl(baseUrl, rawUrl)
-        } else {
-            DomainNormalizer.resolveRelativeUrl(baseUrl, "/$rawUrl")
+        val explicitRawUrl = obj.firstStringOrRendered(*explicitUrlKeys)
+        val bareSlug = if (explicitRawUrl == null) obj.firstStringOrRendered("slug") else null
+        val rawUrl = explicitRawUrl ?: bareSlug ?: return null
+        val detectedType = detectContentType(obj)
+
+        val resolvedUrl = when {
+            rawUrl.startsWith("http://") || rawUrl.startsWith("https://") || rawUrl.startsWith("/") -> {
+                DomainNormalizer.resolveRelativeUrl(baseUrl, rawUrl)
+            }
+            rawUrl.contains("/") -> {
+                DomainNormalizer.resolveRelativeUrl(baseUrl, "/$rawUrl")
+            }
+            bareSlug != null -> {
+                val cleanSlug = bareSlug.trim().trim('/')
+                if (cleanSlug.isEmpty() || cleanSlug.contains(' ')) return null
+                val inferredPrefix = inferSlugRoutePrefix(detectedType, obj, baseUrl)
+                DomainNormalizer.resolveRelativeUrl(baseUrl, "$inferredPrefix/$cleanSlug")
+            }
+            else -> {
+                DomainNormalizer.resolveRelativeUrl(baseUrl, "/$rawUrl")
+            }
         } ?: return null
 
         val desc = obj.firstStringOrRendered("description", "synopsis", "overview", "summary", "excerpt", "shortDescription")
@@ -272,10 +288,41 @@ object JsonParser {
             releaseYear = year,
             rating = rating,
             language = language,
-            contentType = detectContentType(obj),
+            contentType = detectedType,
             category = category,
             genres = genres
         )
+    }
+
+    private fun inferSlugRoutePrefix(
+        contentType: ContentType,
+        obj: JsonObject,
+        baseUrl: String
+    ): String {
+        val explicitSection = obj.firstStringOrRendered("basePath", "urlPrefix", "routePrefix")
+            ?.trim()
+            ?.trim('/')
+            ?.takeIf { it.isNotEmpty() && !it.contains(' ') }
+        if (explicitSection != null) return "/$explicitSection"
+
+        // If the JSON payload came from a known media section URL like /movies or /series, preserve that section
+        val basePath = try {
+            java.net.URI(baseUrl).rawPath.orEmpty().trim('/')
+        } catch (_: Exception) {
+            ""
+        }
+        val firstSegment = basePath.substringBefore('/').lowercase(Locale.ROOT)
+        if (firstSegment in setOf("movie", "movies", "film", "films", "watch", "video", "videos", "series", "show", "shows", "tv", "anime", "title")) {
+            return "/$firstSegment"
+        }
+
+        return when (contentType) {
+            ContentType.MOVIE -> "/movie"
+            ContentType.SERIES -> "/series"
+            ContentType.EPISODE -> "/episode"
+            ContentType.VIDEO -> "/video"
+            else -> ""
+        }
     }
 
     private fun extractEpisodeFromObject(obj: JsonObject, baseUrl: String): Episode? {

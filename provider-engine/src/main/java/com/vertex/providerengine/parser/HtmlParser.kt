@@ -32,13 +32,6 @@ data class HtmlParseBundle(
 
 object HtmlParser {
 
-    private val CATEGORY_HINTS = listOf(
-        "movie", "movies", "film", "films", "show", "shows", "series", "tv",
-        "drama", "comedy", "action", "documentary", "anime", "kids", "music",
-        "live", "news", "sports", "originals", "trending", "popular", "videos",
-        "watch", "browse", "catalog", "channels", "podcasts", "articles", "categories"
-    )
-
     fun parse(
         html: String,
         baseUrl: String,
@@ -59,7 +52,7 @@ object HtmlParser {
         val feeds = discoverAlternateFeeds(document, baseUrl)
         val (searchEndpoints, openSearchUrls) = discoverSearchEndpoints(document, baseUrl, jsonLd.searchUrlTemplate)
         val jsonApiHints = discoverPublicJsonHints(document, html, baseUrl)
-        val catalogs = discoverCategoryLinks(document, baseUrl)
+        val catalogs = UniversalCategoryExtractor.extractFromDocument(document, html, baseUrl)
         val deepResult = DeepStreamExtractor.extractFromHtmlAndScripts(
             document = document,
             rawHtml = html,
@@ -70,10 +63,24 @@ object HtmlParser {
         val htmlStreams = (deepResult.streams + ogExtras.first).distinctBy { it.url }
         val allEmbeds = (deepResult.embedCandidates + ogExtras.second).distinctBy { it.url }
 
-        val mergedPosts = if (customRules.hasCssRules && domClusters.posts.isNotEmpty()) {
-            (domClusters.posts + jsonLd.posts + hydration.posts).distinctBy { it.contentUrl }
-        } else {
-            (jsonLd.posts + hydration.posts + domClusters.posts).distinctBy { it.contentUrl }
+        val rawMergedPosts = reconcileAndMergePosts(
+            document = document,
+            baseUrl = baseUrl,
+            domPosts = domClusters.posts,
+            jsonLdPosts = jsonLd.posts,
+            hydrationPosts = hydration.posts,
+            preferDomFirst = customRules.hasCssRules && domClusters.posts.isNotEmpty()
+        )
+        val mergedPosts = UniversalCategoryExtractor.enrichPostsWithSectionHeadings(
+            document = document,
+            baseUrl = baseUrl,
+            posts = rawMergedPosts
+        ).map { post ->
+            if (!post.isCategory && UniversalCategoryExtractor.looksLikeCategoryUrl(post.contentUrl, post.title)) {
+                post.copy(isCategory = true, contentType = com.vertex.providerengine.models.ContentType.CATEGORY)
+            } else {
+                post
+            }
         }
 
         val mergedStreams = DeepStreamExtractor.rankStreams(jsonLd.streams + hydration.streams + htmlStreams)
@@ -114,13 +121,13 @@ object HtmlParser {
         if (rawHtml.contains("__REMIX_CONTEXT__")) {
             detected.add("Remix")
         }
-        if (document.selectFirst("meta[name=generator][content*=WordPress i]") != null || rawHtml.contains("/wp-content/") || rawHtml.contains("/wp-json/")) {
+        if (document.selectFirst("meta[name=generator][content~=(?i)WordPress]") != null || rawHtml.contains("/wp-content/") || rawHtml.contains("/wp-json/")) {
             detected.add("WordPress")
         }
         if (document.selectFirst("div#root, div#app, [data-reactroot], app-root") != null) {
             detected.add("SPA Runtime")
         }
-        if (document.selectFirst("meta[name=generator][content*=Gatsby i]") != null) {
+        if (document.selectFirst("meta[name=generator][content~=(?i)Gatsby]") != null) {
             detected.add("Gatsby")
         }
         if (document.select("script[type=application/ld+json]").isNotEmpty()) {
@@ -137,7 +144,7 @@ object HtmlParser {
         if (extractedPosts.size >= 3) return false
         val hasSpaMountNode = document.selectFirst("div#root, div#app, div#__next, div#__nuxt, app-root") != null
         val scriptCount = document.select("script[src]").size
-        val bodyTextLength = document.body()?.text()?.trim()?.length ?: 0
+        val bodyTextLength = document.body().text().trim().length
         return (hasSpaMountNode && extractedPosts.isEmpty()) || (scriptCount >= 3 && bodyTextLength < 250 && extractedPosts.isEmpty())
     }
 
@@ -250,52 +257,6 @@ object HtmlParser {
         return hints.toList()
     }
 
-    private fun discoverCategoryLinks(document: Document, baseUrl: String): List<CatalogItem> {
-        val baseHost = try {
-            DomainNormalizer.normalize(baseUrl).host
-        } catch (_: Exception) {
-            return emptyList()
-        }
-
-        val items = mutableListOf<CatalogItem>()
-        val navLinks = document.select("header a[href], nav a[href], [role=navigation] a[href], [class*=menu i] a[href], [class*=category i] a[href]")
-        navLinks.forEachIndexed { idx, anchor ->
-            val text = anchor.text().trim()
-            if (text.length !in 2..36) return@forEachIndexed
-            val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, anchor.attr("href")) ?: return@forEachIndexed
-            if (resolved == baseUrl || resolved == "$baseUrl/") return@forEachIndexed
-
-            val targetHost = try {
-                DomainNormalizer.normalize(resolved).host
-            } catch (_: Exception) {
-                return@forEachIndexed
-            }
-            if (!DomainNormalizer.isSameOriginOrSubdomain(baseHost, targetHost)) return@forEachIndexed
-
-            val lowerText = text.lowercase(Locale.ROOT)
-            val lowerUrl = resolved.lowercase(Locale.ROOT)
-            val isMediaCategory = CATEGORY_HINTS.any { hint ->
-                lowerText.contains(hint) || lowerUrl.contains("/$hint")
-            } || anchor.parents().any { it.tagName().equals("nav", ignoreCase = true) }
-
-            if (!isMediaCategory) return@forEachIndexed
-
-            val slug = lowerText.replace(Regex("[^a-z0-9]+"), "-").trim('-').ifEmpty { "cat-$idx" }
-            items.add(
-                CatalogItem(
-                    id = "cat_${slug}_${resolved.hashCode()}",
-                    title = text,
-                    category = text,
-                    filter = resolved,
-                    page = 1,
-                    sourceUrl = resolved
-                )
-            )
-        }
-
-        return items.distinctBy { it.sourceUrl }.take(20)
-    }
-
     private fun extractOpenGraphVideoOrEmbed(
         openGraph: OpenGraphData,
         baseUrl: String,
@@ -325,5 +286,222 @@ object HtmlParser {
                 )
             )
         }
+    }
+
+    /**
+     * Prevents HTTP 404 errors caused by bare JSON/hydration slugs (e.g. `"slug": "the-man-with-the-bag"`
+     * resolving to `/the-man-with-the-bag`) when the real rendered DOM contains clickable links like
+     * `<a href="/movies/the-man-with-the-bag">The Man with the Bag</a>`.
+     * Always prefers verified DOM `<a href>` URLs while retaining rich JSON-LD/hydration metadata.
+     */
+    private fun reconcileAndMergePosts(
+        document: Document,
+        baseUrl: String,
+        domPosts: List<MediaPost>,
+        jsonLdPosts: List<MediaPost>,
+        hydrationPosts: List<MediaPost>,
+        preferDomFirst: Boolean
+    ): List<MediaPost> {
+        val baseHost = extractHostOrNull(baseUrl)
+        val verifiedDomUrls = linkedSetOf<String>()
+        val verifiedByTitle = linkedMapOf<String, String>()
+        val verifiedBySlug = linkedMapOf<String, String>()
+
+        fun registerVerifiedLink(url: String, label: String?) {
+            val normUrl = url.trimEnd('/').lowercase(Locale.ROOT)
+            verifiedDomUrls.add(normUrl)
+
+            val normTitle = normalizeKeyTitle(label)
+            if (normTitle.length >= 2) {
+                val existing = verifiedByTitle[normTitle]
+                if (existing == null || scoreVerifiedUrl(url) > scoreVerifiedUrl(existing)) {
+                    verifiedByTitle[normTitle] = url
+                }
+            }
+
+            val slug = extractLastPathSegment(url)
+            if (slug.length >= 3) {
+                val existing = verifiedBySlug[slug]
+                if (existing == null || scoreVerifiedUrl(url) > scoreVerifiedUrl(existing)) {
+                    verifiedBySlug[slug] = url
+                }
+            }
+        }
+
+        // 1. Register verified links from extracted DOM clusters first
+        domPosts.forEach { post ->
+            registerVerifiedLink(post.contentUrl, post.title)
+        }
+
+        // 2. Register all clickable <a href> anchors on the page (same host/subdomain)
+        document.select("a[href]").forEach { anchor ->
+            val href = anchor.attr("href").trim()
+            val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, href) ?: return@forEach
+            val targetHost = extractHostOrNull(resolved)
+            if (baseHost != null && targetHost != null && !DomainNormalizer.isSameOriginOrSubdomain(baseHost, targetHost)) {
+                return@forEach
+            }
+            val label = anchor.attr("title").trim()
+                .ifBlank { anchor.selectFirst("h1, h2, h3, h4, img[alt]")?.let { el -> el.attr("alt").ifBlank { el.text() } }.orEmpty().trim() }
+                .ifBlank { anchor.text().trim() }
+            registerVerifiedLink(resolved, label)
+        }
+
+        fun healPostUrl(post: MediaPost): MediaPost {
+            val normUrl = post.contentUrl.trimEnd('/').lowercase(Locale.ROOT)
+            if (normUrl in verifiedDomUrls) return post
+
+            val postHost = extractHostOrNull(post.contentUrl)
+            val normTitle = normalizeKeyTitle(post.title)
+            val titleMatch = if (normTitle.length >= 2) verifiedByTitle[normTitle] else null
+            if (titleMatch != null && isCompatibleHost(postHost, extractHostOrNull(titleMatch))) {
+                return post.copy(contentUrl = titleMatch)
+            }
+
+            val postSlug = extractLastPathSegment(post.contentUrl)
+            val slugMatch = if (postSlug.length >= 3) verifiedBySlug[postSlug] else null
+            if (slugMatch != null && isCompatibleHost(postHost, extractHostOrNull(slugMatch))) {
+                return post.copy(contentUrl = slugMatch)
+            }
+
+            // Also try matching slugified title (e.g. "The Man with the Bag" -> "the-man-with-the-bag")
+            val titleSlug = slugifyTitle(post.title)
+            val titleSlugMatch = if (titleSlug.length >= 3) verifiedBySlug[titleSlug] else null
+            if (titleSlugMatch != null && isCompatibleHost(postHost, extractHostOrNull(titleSlugMatch))) {
+                return post.copy(contentUrl = titleSlugMatch)
+            }
+
+            return post
+        }
+
+        val healedJsonLd = jsonLdPosts.map(::healPostUrl)
+        val healedHydration = hydrationPosts.map(::healPostUrl)
+
+        val ordered = if (preferDomFirst || domPosts.isNotEmpty()) {
+            // Put verified DOM cards first, then JSON-LD, then reconciled hydration
+            domPosts + healedJsonLd + healedHydration
+        } else {
+            healedJsonLd + healedHydration + domPosts
+        }
+
+        // Merge duplicates by URL and by normalized title, enriching metadata without overwriting verified DOM URLs
+        val mergedByUrl = linkedMapOf<String, MediaPost>()
+        val urlByTitle = linkedMapOf<String, String>()
+
+        for (post in ordered) {
+            val urlKey = post.contentUrl.trimEnd('/').lowercase(Locale.ROOT)
+            val titleKey = normalizeKeyTitle(post.title)
+            val existingUrlForTitle = if (titleKey.length >= 2) urlByTitle[titleKey] else null
+
+            val targetKey = when {
+                mergedByUrl.containsKey(urlKey) -> urlKey
+                existingUrlForTitle != null && mergedByUrl.containsKey(existingUrlForTitle) -> {
+                    val existing = mergedByUrl[existingUrlForTitle]!!
+                    val existingVerified = existingUrlForTitle in verifiedDomUrls
+                    val incomingVerified = urlKey in verifiedDomUrls
+                    if (!existingVerified && incomingVerified) {
+                        // Upgrade to the verified DOM URL!
+                        mergedByUrl.remove(existingUrlForTitle)
+                        mergedByUrl[urlKey] = mergePostMetadata(primary = post, secondary = existing)
+                        urlByTitle[titleKey] = urlKey
+                        continue
+                    }
+                    existingUrlForTitle
+                }
+                else -> null
+            }
+
+            if (targetKey != null) {
+                val existing = mergedByUrl[targetKey]!!
+                mergedByUrl[targetKey] = mergePostMetadata(primary = existing, secondary = post)
+            } else {
+                mergedByUrl[urlKey] = post
+                if (titleKey.length >= 2) {
+                    urlByTitle.putIfAbsent(titleKey, urlKey)
+                }
+            }
+        }
+
+        return mergedByUrl.values.toList()
+    }
+
+    private fun mergePostMetadata(primary: MediaPost, secondary: MediaPost): MediaPost {
+        return primary.copy(
+            description = primary.description ?: secondary.description,
+            imageUrl = primary.imageUrl ?: secondary.imageUrl,
+            releaseYear = primary.releaseYear ?: secondary.releaseYear,
+            rating = primary.rating ?: secondary.rating,
+            language = primary.language ?: secondary.language,
+            category = primary.category ?: secondary.category,
+            genres = (primary.genres + secondary.genres).distinctBy { it.lowercase(Locale.ROOT) },
+            contentType = if (primary.contentType != com.vertex.providerengine.models.ContentType.UNKNOWN) {
+                primary.contentType
+            } else {
+                secondary.contentType
+            },
+            isCategory = primary.isCategory || secondary.isCategory,
+            itemCount = primary.itemCount ?: secondary.itemCount
+        )
+    }
+
+    private fun scoreVerifiedUrl(url: String): Int {
+        var score = 0
+        val path = try {
+            java.net.URI(url).rawPath.orEmpty().trim('/')
+        } catch (_: Exception) {
+            ""
+        }
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        score += segments.size.coerceAtMost(4) * 10
+        val lower = path.lowercase(Locale.ROOT)
+        if (lower.startsWith("movie") || lower.startsWith("watch") || lower.startsWith("video") ||
+            lower.startsWith("film") || lower.startsWith("series") || lower.startsWith("show") ||
+            lower.startsWith("title") || lower.startsWith("anime")
+        ) {
+            score += 25
+        }
+        if (!url.contains('?')) score += 5
+        return score
+    }
+
+    private fun extractLastPathSegment(url: String): String {
+        val path = try {
+            java.net.URI(url).rawPath.orEmpty().trim('/')
+        } catch (_: Exception) {
+            url.substringBefore('?').substringBefore('#').trimEnd('/')
+        }
+        val last = path.substringAfterLast('/')
+            .substringBeforeLast(".html")
+            .substringBeforeLast(".htm")
+            .lowercase(Locale.ROOT)
+            .trim()
+        return last
+    }
+
+    private fun normalizeKeyTitle(raw: String?): String {
+        if (raw.isNullOrBlank()) return ""
+        return raw.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]+"), " ")
+            .trim()
+    }
+
+    private fun slugifyTitle(raw: String): String {
+        return raw.lowercase(Locale.ROOT)
+            .replace(Regex("[^a-z0-9]+"), "-")
+            .trim('-')
+    }
+
+    private fun extractHostOrNull(url: String): String? {
+        return try {
+            DomainNormalizer.normalize(url).host
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun isCompatibleHost(hostA: String?, hostB: String?): Boolean {
+        if (hostA == null || hostB == null) return true
+        return DomainNormalizer.isSameOriginOrSubdomain(hostA, hostB) ||
+            DomainNormalizer.isSameOriginOrSubdomain(hostB, hostA)
     }
 }

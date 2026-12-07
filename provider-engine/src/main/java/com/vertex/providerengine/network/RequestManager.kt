@@ -38,6 +38,32 @@ class RequestManager(
             "content-length",
             "transfer-encoding"
         )
+
+        private val CHALLENGE_MARKERS = listOf(
+            "just a moment...",
+            "checking your browser",
+            "cf-browser-verification",
+            "challenge-platform",
+            "attention required! | cloudflare",
+            "ddos-guard",
+            "enable javascript and cookies to continue",
+            "verifying you are human",
+            "please wait while we verify"
+        )
+
+        fun isLikelyChallengePage(body: String): Boolean {
+            if (body.length > 60_000) return false
+            val lower = body.lowercase(Locale.ROOT)
+            return CHALLENGE_MARKERS.any { lower.contains(it) }
+        }
+
+        fun isRecoverableHttpBlock(httpStatus: Int?): Boolean {
+            return httpStatus in setOf(401, 403, 406, 429, 503, 520, 521, 522, 525)
+        }
+    }
+
+    fun syncWebViewCookies(pageUrl: String, cookieHeader: String?) {
+        (httpClient.cookieJar as? SessionCookieJar)?.syncFromWebView(pageUrl, cookieHeader)
     }
 
     suspend fun get(
@@ -58,7 +84,7 @@ class RequestManager(
                     recoverable = false
                 )
             }
-            is UrlValidationResult.Valid -> initialValidation.normalized.normalizedUrl
+            is UrlValidationResult.Valid -> initialValidation.normalized.requestUrl
         }
 
         if (useCache && cache != null) {
@@ -145,8 +171,13 @@ class RequestManager(
             val requestBuilder = Request.Builder()
                 .url(currentUrl)
                 .header("User-Agent", HttpClientFactory.DEFAULT_USER_AGENT)
-                .header("Accept", "text/html,application/xhtml+xml,application/json,application/xml,application/rss+xml,application/atom+xml;q=0.9,*/*;q=0.5")
+                .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8")
                 .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Upgrade-Insecure-Requests", "1")
+                .header("Sec-Fetch-Dest", "document")
+                .header("Sec-Fetch-Mode", "navigate")
+                .header("Sec-Fetch-Site", if (headers.keys.any { it.equals("Referer", ignoreCase = true) }) "same-origin" else "none")
+                .header("Sec-Fetch-User", "?1")
 
             headers.forEach { (key, value) ->
                 requestBuilder.header(key, value)

@@ -10,6 +10,7 @@ enum class ContentType {
     VIDEO,
     LIVE,
     ARTICLE,
+    CATEGORY,
     UNKNOWN
 }
 
@@ -25,5 +26,10 @@ data class MediaPost(
     val language: String? = null,
     val contentType: ContentType = ContentType.UNKNOWN,
     val category: String? = null,
-    val genres: List<String> = emptyList()
-)
+    val genres: List<String> = emptyList(),
+    val isCategory: Boolean = false,
+    val itemCount: Int? = null
+) {
+    val isCategoryCard: Boolean
+        get() = isCategory || contentType == ContentType.CATEGORY
+}

@@ -19,15 +19,20 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.ArrowForward
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Movie
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.WarningAmber
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledIconButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -322,16 +327,25 @@ fun StudioEmptyState(
 fun MediaPosterCard(
     post: MediaPost,
     onClick: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onQuickPlay: (() -> Unit)? = null
 ) {
+    val isCategory = post.isCategoryCard
     Card(
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
-            .testTag("media_post_card_${post.id}"),
+            .testTag(if (isCategory) "category_post_card_${post.id}" else "media_post_card_${post.id}"),
         shape = MaterialTheme.shapes.medium,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+        border = BorderStroke(
+            width = 1.dp,
+            color = if (isCategory) {
+                MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+            } else {
+                MaterialTheme.colorScheme.outlineVariant
+            }
+        )
     ) {
         Column {
             Box(
@@ -356,24 +370,114 @@ fun MediaPosterCard(
                     )
                 } else {
                     Icon(
-                        imageVector = Icons.Default.Movie,
+                        imageVector = if (isCategory) Icons.Default.FolderOpen else Icons.Default.Movie,
                         contentDescription = post.title,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f),
+                        tint = if (isCategory) {
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                        } else {
+                            MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.5f)
+                        },
                         modifier = Modifier
                             .size(36.dp)
                             .align(Alignment.Center)
                     )
                 }
 
-                if (post.contentType != ContentType.UNKNOWN) {
-                    StudioTagChip(
-                        text = post.contentType.name,
-                        containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.82f),
-                        contentColor = MaterialTheme.colorScheme.primary,
+                // Bottom gradient vignette for readable overlays
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.Transparent,
+                                    MaterialTheme.colorScheme.background.copy(alpha = 0.82f)
+                                )
+                            )
+                        )
+                )
+
+                if (isCategory) {
+                    Surface(
                         modifier = Modifier
                             .align(Alignment.TopStart)
-                            .padding(8.dp)
-                    )
+                            .padding(8.dp),
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.background.copy(alpha = 0.85f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.FolderOpen,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = stringResource(R.string.catalog_category_badge),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+
+                    Surface(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(8.dp),
+                        shape = CircleShape,
+                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.92f),
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.5f))
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowForward,
+                            contentDescription = stringResource(R.string.catalog_open_category),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(7.dp)
+                                .size(18.dp)
+                        )
+                    }
+                } else {
+                    if (post.contentType != ContentType.UNKNOWN) {
+                        StudioTagChip(
+                            text = post.contentType.name,
+                            containerColor = MaterialTheme.colorScheme.background.copy(alpha = 0.82f),
+                            contentColor = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .align(Alignment.TopStart)
+                                .padding(8.dp)
+                        )
+                    }
+
+                    if (onQuickPlay != null) {
+                        FilledIconButton(
+                            onClick = onQuickPlay,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = MaterialTheme.colorScheme.onPrimary
+                            ),
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(4.dp)
+                                .size(48.dp)
+                                .padding(6.dp)
+                                .testTag("quick_play_button_${post.id}")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = stringResource(R.string.catalog_quick_play),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
                 }
             }
 
@@ -389,12 +493,19 @@ fun MediaPosterCard(
                     overflow = TextOverflow.Ellipsis
                 )
 
-                val metaParts = listOfNotNull(
-                    post.releaseYear?.toString(),
-                    post.rating,
-                    post.language,
-                    post.category
-                )
+                val metaParts = if (isCategory) {
+                    listOfNotNull(
+                        post.itemCount?.let { "$it videos" },
+                        "Tap to browse videos"
+                    )
+                } else {
+                    listOfNotNull(
+                        post.releaseYear?.toString(),
+                        post.rating,
+                        post.language,
+                        post.category
+                    )
+                }
                 if (metaParts.isNotEmpty()) {
                     Text(
                         text = metaParts.joinToString(" • "),
@@ -405,7 +516,7 @@ fun MediaPosterCard(
                     )
                 }
 
-                if (!post.description.isNullOrBlank()) {
+                if (!isCategory && !post.description.isNullOrBlank()) {
                     Text(
                         text = post.description!!,
                         style = MaterialTheme.typography.bodySmall,

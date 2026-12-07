@@ -53,13 +53,47 @@ class UniversalStreamResolver(
 
         val trace = mutableListOf<String>()
 
-        // Stage 2: Fetch primary content page & run deep static/script/hydration extraction
-        val res = requestManager.get(
+        // Stage 2: Fetch primary content page (with WebView recovery on 403/503/JS challenge)
+        var res = requestManager.get(
             url = contentUrl,
             policy = policy,
             customHeaders = baseHeaders,
             useCache = true
         )
+
+        val stage2Blocked = (
+            (!res.success || res.data == null) &&
+                RequestManager.isRecoverableHttpBlock(res.error?.httpStatus)
+            ) || (
+            res.success &&
+                res.data?.mediaKind == ResponseMediaKind.HTML &&
+                RequestManager.isLikelyChallengePage(res.data.body)
+            )
+
+        if (stage2Blocked && config.webViewMode != WebViewMode.DISABLED && spaRenderer != null) {
+            val spaRecovery = spaRenderer.renderPage(
+                url = contentUrl,
+                policy = policy,
+                userAgent = userAgent
+            )
+            if (spaRecovery != null && (spaRecovery.renderedHtml.isNotBlank() || spaRecovery.observedMediaRequests.isNotEmpty())) {
+                val finalUrl = spaRecovery.finalUrl ?: contentUrl
+                requestManager.syncWebViewCookies(finalUrl, spaRecovery.cookieHeader)
+                res = ProviderResult.ok(
+                    data = com.vertex.providerengine.network.HttpFetchResponse(
+                        finalUrl = finalUrl,
+                        statusCode = 200,
+                        contentType = "text/html; charset=utf-8",
+                        mediaKind = ResponseMediaKind.HTML,
+                        body = spaRecovery.renderedHtml,
+                        headers = emptyMap()
+                    ),
+                    source = finalUrl
+                )
+                trace.add("Stage 2 recovered via WebView fallback after HTTP block/challenge.")
+            }
+        }
+
         if (!res.success || res.data == null) {
             return ProviderResult(
                 success = false,
@@ -141,6 +175,7 @@ class UniversalStreamResolver(
                     policy = policy,
                     userAgent = userAgent
                 ) ?: continue
+                requestManager.syncWebViewCookies(spaRes.finalUrl ?: targetUrl, spaRes.cookieHeader)
                 sniffedCount++
 
                 val newlyDiscoveredFromSpa = collectFromSpaRender(
@@ -410,9 +445,9 @@ class UniversalStreamResolver(
     }
 
     companion object {
-        private const val MAX_EMBED_DEPTH = 2
-        private const val MAX_EMBED_FETCHES = 6
+        private const val MAX_EMBED_DEPTH = 3
+        private const val MAX_EMBED_FETCHES = 8
         private const val MAX_HEADLESS_EMBED_SNIFFS = 2
-        private const val MAX_EMBED_FALLBACKS = 5
+        private const val MAX_EMBED_FALLBACKS = 6
     }
 }

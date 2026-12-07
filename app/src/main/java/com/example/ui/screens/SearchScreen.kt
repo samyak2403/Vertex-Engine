@@ -48,7 +48,9 @@ fun SearchScreen(
     onQueryChange: (String) -> Unit,
     onSubmitSearch: () -> Unit,
     onLoadNextPage: () -> Unit,
-    onOpenMediaDetails: (MediaPost) -> Unit
+    onOpenMediaDetails: (MediaPost) -> Unit,
+    onQuickPlay: (MediaPost) -> Unit = {},
+    onOpenCategoryPost: (MediaPost) -> Unit = onOpenMediaDetails
 ) {
     Scaffold(
         topBar = {
@@ -156,7 +158,10 @@ fun SearchScreen(
                             items(uiState.searchResults, key = { it.id }) { post ->
                                 MediaPosterCard(
                                     post = post,
-                                    onClick = { onOpenMediaDetails(post) }
+                                    onClick = {
+                                        if (post.isCategoryCard) onOpenCategoryPost(post) else onOpenMediaDetails(post)
+                                    },
+                                    onQuickPlay = if (post.isCategoryCard) null else ({ onQuickPlay(post) })
                                 )
                             }
 

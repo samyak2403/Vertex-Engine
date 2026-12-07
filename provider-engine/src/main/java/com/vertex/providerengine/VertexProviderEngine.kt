@@ -10,6 +10,7 @@ import com.vertex.providerengine.provider.ProviderDiscoveryEngine
 import com.vertex.providerengine.provider.ProviderFactory
 import com.vertex.providerengine.provider.ProviderRegistry
 import com.vertex.providerengine.provider.UniversalProviderTaskEngine
+import com.vertex.providerengine.provider.VertexManifestImporter
 import com.vertex.providerengine.storage.InMemoryProviderCache
 import com.vertex.providerengine.storage.InMemoryProviderConfigStore
 import com.vertex.providerengine.storage.ProviderCache
@@ -30,7 +31,8 @@ class VertexProviderEngine private constructor(
     val providerFactory: ProviderFactory,
     val registry: ProviderRegistry,
     val discoveryEngine: ProviderDiscoveryEngine,
-    val taskEngine: UniversalProviderTaskEngine = UniversalProviderTaskEngine()
+    val taskEngine: UniversalProviderTaskEngine = UniversalProviderTaskEngine(),
+    val manifestImporter: VertexManifestImporter = VertexManifestImporter(requestManager, taskEngine)
 ) {
     fun registerAdapter(adapter: ProviderAdapter) {
         providerFactory.registerAdapter(adapter)
@@ -55,6 +57,11 @@ class VertexProviderEngine private constructor(
                 providerFactory = factory,
                 spaRenderer = spaRenderer
             )
+            val taskEngine = UniversalProviderTaskEngine()
+            val manifestImporter = VertexManifestImporter(
+                requestManager = requestManager,
+                taskEngine = taskEngine
+            )
             return VertexProviderEngine(
                 httpClient = httpClient,
                 cache = cache,
@@ -62,7 +69,9 @@ class VertexProviderEngine private constructor(
                 requestManager = requestManager,
                 providerFactory = factory,
                 registry = registry,
-                discoveryEngine = discovery
+                discoveryEngine = discovery,
+                taskEngine = taskEngine,
+                manifestImporter = manifestImporter
             )
         }
 
@@ -85,6 +94,12 @@ class VertexProviderEngine private constructor(
                 providerFactory = factory,
                 spaRenderer = spaRenderer
             )
+            val taskEngine = UniversalProviderTaskEngine()
+            val manifestImporter = VertexManifestImporter(
+                requestManager = requestManager,
+                taskEngine = taskEngine,
+                allowLoopbackForTesting = allowLoopbackForTesting
+            )
             return VertexProviderEngine(
                 httpClient = httpClient,
                 cache = cache,
@@ -92,7 +107,9 @@ class VertexProviderEngine private constructor(
                 requestManager = requestManager,
                 providerFactory = factory,
                 registry = registry,
-                discoveryEngine = discovery
+                discoveryEngine = discovery,
+                taskEngine = taskEngine,
+                manifestImporter = manifestImporter
             )
         }
     }

@@ -81,5 +81,6 @@ data class PaginatedPosts(
     val currentPage: Int = 1,
     val nextPageUrl: String? = null,
     val hasNextPage: Boolean = false,
-    val totalDiscovered: Int = items.size
+    val totalDiscovered: Int = items.size,
+    val subCategories: List<CatalogItem> = emptyList()
 )

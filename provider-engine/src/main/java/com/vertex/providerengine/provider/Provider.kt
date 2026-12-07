@@ -19,11 +19,19 @@ interface Provider {
 
     suspend fun getCatalog(): ProviderResult<List<CatalogItem>>
 
+    suspend fun refreshCatalog(): ProviderResult<List<CatalogItem>> = getCatalog()
+
     suspend fun getPosts(filter: String, page: Int = 1): ProviderResult<PaginatedPosts>
+
+    suspend fun getPosts(filter: String, page: Int = 1, forceRefresh: Boolean): ProviderResult<PaginatedPosts> =
+        getPosts(filter, page)
 
     suspend fun search(query: String, page: Int = 1): ProviderResult<PaginatedPosts>
 
     suspend fun getMetadata(contentUrl: String): ProviderResult<MediaMetadata>
+
+    suspend fun getMetadata(contentUrl: String, fallbackTitle: String?): ProviderResult<MediaMetadata> =
+        getMetadata(contentUrl)
 
     suspend fun getEpisodes(seasonUrl: String): ProviderResult<List<Episode>>
 

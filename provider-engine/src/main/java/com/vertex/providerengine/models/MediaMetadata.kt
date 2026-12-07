@@ -21,7 +21,12 @@ data class MediaMetadata(
     val contentType: ContentType = ContentType.UNKNOWN,
     val sourceUrl: String? = null,
     val seasonUrls: List<SeasonReference> = emptyList(),
-    val discoveredStreams: List<MediaStream> = emptyList()
+    val discoveredStreams: List<MediaStream> = emptyList(),
+    val imdbId: String? = null,
+    val tags: List<String> = emptyList(),
+    val linkList: List<MediaLinkGroup> = emptyList(),
+    val isCategoryListing: Boolean = false,
+    val listingPosts: List<MediaPost> = emptyList()
 )
 
 @Serializable
@@ -30,4 +35,21 @@ data class SeasonReference(
     val title: String,
     val seasonUrl: String,
     val episodeCount: Int? = null
+)
+
+@Serializable
+data class MediaLinkGroup(
+    val id: String,
+    val title: String,
+    val quality: String? = null,
+    val episodesLink: String? = null,
+    val directLinks: List<DirectMediaLink> = emptyList()
+)
+
+@Serializable
+data class DirectMediaLink(
+    val title: String,
+    val link: String,
+    val quality: String? = null,
+    val type: String = "movie"
 )

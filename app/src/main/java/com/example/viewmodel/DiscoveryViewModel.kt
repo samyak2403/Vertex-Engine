@@ -14,6 +14,8 @@ import com.vertex.providerengine.network.NetworkSecurityPolicy
 import com.vertex.providerengine.network.UrlValidationResult
 import com.vertex.providerengine.network.UrlValidator
 import com.vertex.providerengine.provider.DiscoveryOptions
+import com.vertex.providerengine.provider.ManifestImportPreview
+import com.vertex.providerengine.provider.ManifestProviderEntry
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -40,7 +42,13 @@ data class DiscoveryUiState(
     val activeUrl: String = "",
     val stages: List<DiscoveryStageUpdate> = defaultStages(),
     val completedReport: DiscoveryReport? = null,
-    val error: ProviderError? = null
+    val error: ProviderError? = null,
+    val manifestUrlInput: String = "",
+    val isLoadingManifest: Boolean = false,
+    val manifestPreview: ManifestImportPreview? = null,
+    val manifestError: String? = null,
+    val manifestStatusMessage: String? = null,
+    val importedManifestIds: Set<String> = emptySet()
 ) {
     companion object {
         fun defaultStages(): List<DiscoveryStageUpdate> = DiscoveryStage.entries.map {
@@ -190,5 +198,98 @@ class DiscoveryViewModel(
         activeDiscoveryJob?.cancel()
         activeDiscoveryJob = null
         _uiState.update { it.copy(isRunning = false, isCancelled = true) }
+    }
+
+    fun onManifestUrlChange(newUrl: String) {
+        _uiState.update {
+            it.copy(
+                manifestUrlInput = newUrl,
+                manifestError = null,
+                manifestStatusMessage = null
+            )
+        }
+    }
+
+    fun fetchManifest() {
+        val rawUrl = _uiState.value.manifestUrlInput.trim()
+        if (rawUrl.isEmpty()) return
+        val allowHttp = _uiState.value.allowHttp
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isLoadingManifest = true,
+                    manifestError = null,
+                    manifestStatusMessage = null,
+                    manifestPreview = null
+                )
+            }
+            val result = repository.fetchManifestPreview(rawUrl, allowHttp = allowHttp)
+            val preview = result.data
+            _uiState.update { state ->
+                if (result.success && preview != null) {
+                    val count = preview.entries.size
+                    state.copy(
+                        isLoadingManifest = false,
+                        manifestPreview = preview,
+                        manifestError = null,
+                        manifestStatusMessage = "Found $count provider(s) in manifest."
+                    )
+                } else {
+                    state.copy(
+                        isLoadingManifest = false,
+                        manifestPreview = null,
+                        manifestError = result.error?.message ?: "Failed to load manifest."
+                    )
+                }
+            }
+        }
+    }
+
+    fun importManifestProvider(entry: ManifestProviderEntry) {
+        val allowHttp = _uiState.value.allowHttp
+        viewModelScope.launch {
+            val result = repository.importManifestEntry(entry, allowHttp = allowHttp)
+            _uiState.update { state ->
+                if (result.success) {
+                    state.copy(
+                        importedManifestIds = state.importedManifestIds + entry.id,
+                        manifestError = null,
+                        manifestStatusMessage = "Imported '${entry.displayName}' into saved providers."
+                    )
+                } else {
+                    state.copy(
+                        manifestError = result.error?.message ?: "Could not import '${entry.displayName}'."
+                    )
+                }
+            }
+        }
+    }
+
+    fun importAllManifestProviders() {
+        val entries = _uiState.value.manifestPreview?.entries.orEmpty()
+        val ready = entries.filter { !it.baseUrl.isNullOrBlank() || it.bundledConfig != null }
+        if (ready.isEmpty()) {
+            _uiState.update {
+                it.copy(manifestError = "No manifest entries contain a direct baseUrl or bundled config.")
+            }
+            return
+        }
+        val allowHttp = _uiState.value.allowHttp
+        viewModelScope.launch {
+            val importedIds = mutableSetOf<String>()
+            for (entry in ready) {
+                val res = repository.importManifestEntry(entry, allowHttp = allowHttp)
+                if (res.success) {
+                    importedIds.add(entry.id)
+                }
+            }
+            _uiState.update { state ->
+                state.copy(
+                    importedManifestIds = state.importedManifestIds + importedIds,
+                    manifestError = null,
+                    manifestStatusMessage = "Imported ${importedIds.size} of ${ready.size} provider(s) into saved providers."
+                )
+            }
+        }
     }
 }
