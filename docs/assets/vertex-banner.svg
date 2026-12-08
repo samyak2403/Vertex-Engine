@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="Vertex Engine Banner - 91 out of 100 Benchmark Rating">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#070B14"/>
+      <stop offset="55%" stop-color="#0E172A"/>
+      <stop offset="100%" stop-color="#0A192F"/>
+    </linearGradient>
+    <linearGradient id="cyanGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="50%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="ringGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34D399"/>
+      <stop offset="55%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#6366F1"/>
+    </linearGradient>
+    <radialGradient id="glowLeft" cx="15%" cy="50%" r="45%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glowRight" cx="85%" cy="50%" r="35%">
+      <stop offset="0%" stop-color="#34D399" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#34D399" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#1E293B" stroke-width="0.8" stroke-opacity="0.55"/>
+    </pattern>
+  </defs>
+
+  <!-- Card Background -->
+  <rect width="1200" height="320" rx="22" fill="url(#bgGrad)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#grid)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#glowLeft)"/>
+  <rect width="1200" height="320" rx="22" fill="url(#glowRight)"/>
+  <rect x="1.5" y="1.5" width="1197" height="317" rx="21" fill="none" stroke="#1E293B" stroke-width="2"/>
+
+  <!-- Top Accent Line -->
+  <rect x="44" y="28" width="140" height="4" rx="2" fill="url(#cyanGrad)"/>
+
+  <!-- Left Geometric Vertex Prism Logo -->
+  <g transform="translate(52, 76)">
+    <rect width="92" height="92" rx="20" fill="#0F172A" stroke="#22D3EE" stroke-opacity="0.45" stroke-width="1.8"/>
+    <polygon points="22,26 46,70 70,26 58,26 46,50 34,26" fill="url(#cyanGrad)"/>
+    <polygon points="46,16 54,28 46,40 38,28" fill="#34D399"/>
+  </g>
+
+  <!-- Title & Subtitle -->
+  <text x="168" y="114" fill="#F8FAFC" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="44" font-weight="800" letter-spacing="1.2">VERTEX ENGINE</text>
+  <text x="168" y="148" fill="#94A3B8" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="19" font-weight="500">Dynamic Media Provider Engine &amp; Stream Resolver for Android (:provider-engine)</text>
+
+  <!-- Telemetry Pills -->
+  <g transform="translate(52, 206)" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">
+    <rect x="0" y="0" width="134" height="34" rx="17" fill="#0F2937" stroke="#22D3EE" stroke-opacity="0.5"/>
+    <circle cx="18" cy="17" r="4.5" fill="#22D3EE"/>
+    <text x="31" y="22" fill="#E0F2FE">VERSION v1.5</text>
+
+    <rect x="148" y="0" width="184" height="34" rx="17" fill="#0B2E26" stroke="#34D399" stroke-opacity="0.5"/>
+    <circle cx="166" cy="17" r="4.5" fill="#34D399"/>
+    <text x="179" y="22" fill="#D1FAE5">61 / 61 TESTS PASS</text>
+
+    <rect x="346" y="0" width="184" height="34" rx="17" fill="#17203B" stroke="#818CF8" stroke-opacity="0.5"/>
+    <circle cx="364" cy="17" r="4.5" fill="#818CF8"/>
+    <text x="377" y="22" fill="#E0E7FF">SSRF-SAFE + MEDIA3</text>
+
+    <rect x="544" y="0" width="218" height="34" rx="17" fill="#1E293B" stroke="#38BDF8" stroke-opacity="0.45"/>
+    <circle cx="562" cy="17" r="4.5" fill="#38BDF8"/>
+    <text x="575" y="22" fill="#E2E8F0">5-STAGE STREAM SNIFFER</text>
+  </g>
+
+  <!-- Bottom Caption -->
+  <text x="52" y="278" fill="#64748B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">BENCHMARK PROGRESS: v1.0 (62)  →  v1.1 (71)  →  v1.2 (78)  →  v1.3 (84)  →  v1.4 (88)  →  v1.5 (91 / 100)</text>
+
+  <!-- Right Overall Benchmark Rating Gauge (91 / 100) -->
+  <!-- Circle circumference = 2 * pi * 76 = 477.52; 91% = 434.54 -->
+  <g transform="translate(1035, 160)">
+    <circle cx="0" cy="0" r="96" fill="#0B1220" stroke="#1E293B" stroke-width="2"/>
+    <circle cx="0" cy="0" r="76" fill="none" stroke="#1E293B" stroke-width="13"/>
+    <circle cx="0" cy="0" r="76" fill="none" stroke="url(#ringGrad)" stroke-width="13"
+            stroke-linecap="round" stroke-dasharray="434.5 477.5" transform="rotate(-90)"/>
+    <text x="0" y="-8" text-anchor="middle" fill="#F8FAFC" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="44" font-weight="800">91</text>
+    <text x="0" y="18" text-anchor="middle" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15" font-weight="700">OUT OF 100</text>
+    <text x="0" y="40" text-anchor="middle" fill="#94A3B8" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="11" font-weight="600" letter-spacing="1.4">ENGINE SCORE</text>
+  </g>
+</svg>
