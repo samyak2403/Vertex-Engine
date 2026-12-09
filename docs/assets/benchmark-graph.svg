@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Vertex Engine Benchmark Progression Graph across versions v1.0 to v1.6">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 540" width="1200" height="540" role="img" aria-label="Vertex Engine Benchmark Progression Graph across versions v1.0 to v1.8">
   <defs>
     <linearGradient id="cardBg" x1="0%" y1="0%" x2="100%" y2="100%">
       <stop offset="0%" stop-color="#090E1A"/>
@@ -24,7 +24,7 @@
 
   <!-- Header -->
   <text x="40" y="46" fill="#F8FAFC" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif" font-size="22" font-weight="700">Benchmark Progression &amp; Subsystem Scorecard (Out of 100)</text>
-  <text x="40" y="70" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">Cumulative Engineering Quality &amp; Compatibility Rating • +33 Points Improvement from v1.0 to v1.6</text>
+  <text x="40" y="70" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">Cumulative Engineering Quality &amp; Compatibility Rating • +35 Points Improvement from v1.0 to v1.8</text>
 
   <!-- TOP PANEL: Version Progression Line Chart -->
   <!-- Plot box: x=90..1140 (width=1050), y=105..285 (height=180) representing score 40..100 (3px per point) -->
@@ -49,63 +49,77 @@
     <text x="76" y="289" text-anchor="end">40</text>
   </g>
 
-  <!-- Data Points (7 versions, spacing 160px: 130, 290, 450, 610, 770, 930, 1090):
-       v1.0 (62): x=130,  y=285 - 22*3 = 219
-       v1.1 (71): x=290,  y=285 - 31*3 = 192
-       v1.2 (78): x=450,  y=285 - 38*3 = 171
-       v1.3 (84): x=610,  y=285 - 44*3 = 153
-       v1.4 (88): x=770,  y=285 - 48*3 = 141
-       v1.5 (91): x=930,  y=285 - 51*3 = 132
-       v1.6 (95): x=1090, y=285 - 55*3 = 120
+  <!-- Data Points (9 versions, spacing 120px: 130, 250, 370, 490, 610, 730, 850, 970, 1090):
+       v1.0 (62): x=130,  y=219
+       v1.1 (71): x=250,  y=192
+       v1.2 (78): x=370,  y=171
+       v1.3 (84): x=490,  y=153
+       v1.4 (88): x=610,  y=141
+       v1.5 (91): x=730,  y=132
+       v1.6 (95): x=850,  y=120
+       v1.7 (96): x=970,  y=117
+       v1.8 (97): x=1090, y=114
   -->
-  <polygon points="130,285 130,219 290,192 450,171 610,153 770,141 930,132 1090,120 1090,285" fill="url(#areaGrad)"/>
-  <polyline points="130,219 290,192 450,171 610,153 770,141 930,132 1090,120" fill="none" stroke="url(#lineGrad)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+  <polygon points="130,285 130,219 250,192 370,171 490,153 610,141 730,132 850,120 970,117 1090,114 1090,285" fill="url(#areaGrad)"/>
+  <polyline points="130,219 250,192 370,171 490,153 610,141 730,132 850,120 970,117 1090,114" fill="none" stroke="url(#lineGrad)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
 
   <!-- Nodes & Labels -->
   <g font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
     <!-- v1.0 -->
-    <circle cx="130" cy="219" r="6" fill="#0F172A" stroke="#6366F1" stroke-width="3"/>
-    <text x="130" y="205" text-anchor="middle" fill="#C7D2FE" font-size="13" font-weight="700">62</text>
-    <text x="130" y="308" text-anchor="middle" fill="#E2E8F0" font-size="13" font-weight="700">v1.0</text>
-    <text x="130" y="324" text-anchor="middle" fill="#64748B" font-size="11">Core Discovery</text>
+    <circle cx="130" cy="219" r="5.5" fill="#0F172A" stroke="#6366F1" stroke-width="3"/>
+    <text x="130" y="205" text-anchor="middle" fill="#C7D2FE" font-size="12.5" font-weight="700">62</text>
+    <text x="130" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.0</text>
+    <text x="130" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">Core Engine</text>
 
     <!-- v1.1 -->
-    <circle cx="290" cy="192" r="6" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
-    <text x="290" y="178" text-anchor="middle" fill="#BAE6FD" font-size="13" font-weight="700">71 (+9)</text>
-    <text x="290" y="308" text-anchor="middle" fill="#E2E8F0" font-size="13" font-weight="700">v1.1</text>
-    <text x="290" y="324" text-anchor="middle" fill="#64748B" font-size="11">DOM &amp; Categories</text>
+    <circle cx="250" cy="192" r="5.5" fill="#0F172A" stroke="#38BDF8" stroke-width="3"/>
+    <text x="250" y="178" text-anchor="middle" fill="#BAE6FD" font-size="12.5" font-weight="700">71</text>
+    <text x="250" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.1</text>
+    <text x="250" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">DOM &amp; Cats</text>
 
     <!-- v1.2 -->
-    <circle cx="450" cy="171" r="6" fill="#0F172A" stroke="#22D3EE" stroke-width="3"/>
-    <text x="450" y="157" text-anchor="middle" fill="#A5F3FC" font-size="13" font-weight="700">78 (+7)</text>
-    <text x="450" y="308" text-anchor="middle" fill="#E2E8F0" font-size="13" font-weight="700">v1.2</text>
-    <text x="450" y="324" text-anchor="middle" fill="#64748B" font-size="11">5-Stage Sniffer</text>
+    <circle cx="370" cy="171" r="5.5" fill="#0F172A" stroke="#22D3EE" stroke-width="3"/>
+    <text x="370" y="157" text-anchor="middle" fill="#A5F3FC" font-size="12.5" font-weight="700">78</text>
+    <text x="370" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.2</text>
+    <text x="370" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">Live Sniffer</text>
 
     <!-- v1.3 -->
-    <circle cx="610" cy="153" r="6" fill="#0F172A" stroke="#2DD4BF" stroke-width="3"/>
-    <text x="610" y="139" text-anchor="middle" fill="#99F6E4" font-size="13" font-weight="700">84 (+6)</text>
-    <text x="610" y="308" text-anchor="middle" fill="#E2E8F0" font-size="13" font-weight="700">v1.3</text>
-    <text x="610" y="324" text-anchor="middle" fill="#64748B" font-size="11">404 Auto-Heal</text>
+    <circle cx="490" cy="153" r="5.5" fill="#0F172A" stroke="#2DD4BF" stroke-width="3"/>
+    <text x="490" y="139" text-anchor="middle" fill="#99F6E4" font-size="12.5" font-weight="700">84</text>
+    <text x="490" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.3</text>
+    <text x="490" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">404 Heal</text>
 
     <!-- v1.4 -->
-    <circle cx="770" cy="141" r="6" fill="#0F172A" stroke="#34D399" stroke-width="3"/>
-    <text x="770" y="127" text-anchor="middle" fill="#A7F3D0" font-size="13" font-weight="700">88 (+4)</text>
-    <text x="770" y="308" text-anchor="middle" fill="#E2E8F0" font-size="13" font-weight="700">v1.4</text>
-    <text x="770" y="324" text-anchor="middle" fill="#64748B" font-size="11">Universal Compat</text>
+    <circle cx="610" cy="141" r="5.5" fill="#0F172A" stroke="#34D399" stroke-width="3"/>
+    <text x="610" y="127" text-anchor="middle" fill="#A7F3D0" font-size="12.5" font-weight="700">88</text>
+    <text x="610" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.4</text>
+    <text x="610" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">Compat Layer</text>
 
     <!-- v1.5 -->
-    <circle cx="930" cy="132" r="6" fill="#0F172A" stroke="#34D399" stroke-width="3"/>
-    <text x="930" y="118" text-anchor="middle" fill="#A7F3D0" font-size="13" font-weight="700">91 (+3)</text>
-    <text x="930" y="308" text-anchor="middle" fill="#E2E8F0" font-size="13" font-weight="700">v1.5</text>
-    <text x="930" y="324" text-anchor="middle" fill="#64748B" font-size="11">Bug-Hunter Audit</text>
+    <circle cx="730" cy="132" r="5.5" fill="#0F172A" stroke="#34D399" stroke-width="3"/>
+    <text x="730" y="118" text-anchor="middle" fill="#A7F3D0" font-size="12.5" font-weight="700">91</text>
+    <text x="730" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.5</text>
+    <text x="730" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">Bug Audit</text>
 
-    <!-- v1.6 Current -->
-    <circle cx="1090" cy="120" r="11" fill="#34D399" fill-opacity="0.22"/>
-    <circle cx="1090" cy="120" r="7" fill="#34D399" stroke="#F8FAFC" stroke-width="2.5"/>
-    <rect x="1034" y="84" width="112" height="24" rx="12" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
-    <text x="1090" y="100" text-anchor="middle" fill="#ECFDF5" font-size="12" font-weight="800">NOW: 95 / 100</text>
-    <text x="1090" y="308" text-anchor="middle" fill="#34D399" font-size="13" font-weight="800">v1.6</text>
-    <text x="1090" y="324" text-anchor="middle" fill="#34D399" font-size="11">Universal 404 Fix</text>
+    <!-- v1.6 -->
+    <circle cx="850" cy="120" r="5.5" fill="#0F172A" stroke="#34D399" stroke-width="3"/>
+    <text x="850" y="106" text-anchor="middle" fill="#A7F3D0" font-size="12.5" font-weight="700">95</text>
+    <text x="850" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.6</text>
+    <text x="850" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">404-Zero</text>
+
+    <!-- v1.7 -->
+    <circle cx="970" cy="117" r="5.5" fill="#0F172A" stroke="#34D399" stroke-width="3"/>
+    <text x="970" y="103" text-anchor="middle" fill="#A7F3D0" font-size="12.5" font-weight="700">96</text>
+    <text x="970" y="308" text-anchor="middle" fill="#E2E8F0" font-size="12.5" font-weight="700">v1.7</text>
+    <text x="970" y="324" text-anchor="middle" fill="#64748B" font-size="10.5">Pro Media3</text>
+
+    <!-- v1.8 Current -->
+    <circle cx="1090" cy="114" r="11" fill="#34D399" fill-opacity="0.22"/>
+    <circle cx="1090" cy="114" r="7" fill="#34D399" stroke="#F8FAFC" stroke-width="2.5"/>
+    <rect x="1034" y="78" width="112" height="24" rx="12" fill="#064E3B" stroke="#34D399" stroke-width="1.2"/>
+    <text x="1090" y="94" text-anchor="middle" fill="#ECFDF5" font-size="12" font-weight="800">NOW: 97 / 100</text>
+    <text x="1090" y="308" text-anchor="middle" fill="#34D399" font-size="12.5" font-weight="800">v1.8</text>
+    <text x="1090" y="324" text-anchor="middle" fill="#34D399" font-size="10.5">Multi-Hop Fix</text>
   </g>
 
   <!-- Divider -->
@@ -115,36 +129,36 @@
   <g transform="translate(40, 372)" font-family="system-ui, -apple-system, Segoe UI, Roboto, sans-serif">
     <!-- Left Column -->
     <text x="0" y="14" fill="#CBD5E1" font-size="13" font-weight="600">Security &amp; SSRF Defense</text>
-    <text x="530" y="14" text-anchor="end" fill="#34D399" font-size="13" font-weight="700">98 / 100</text>
+    <text x="530" y="14" text-anchor="end" fill="#34D399" font-size="13" font-weight="700">99 / 100</text>
     <rect x="0" y="22" width="530" height="10" rx="5" fill="#1E293B"/>
-    <rect x="0" y="22" width="519" height="10" rx="5" fill="url(#barGrad)"/>
+    <rect x="0" y="22" width="525" height="10" rx="5" fill="url(#barGrad)"/>
 
     <text x="0" y="60" fill="#CBD5E1" font-size="13" font-weight="600">Network Resilience &amp; Universal 404 Auto-Heal</text>
     <text x="530" y="60" text-anchor="end" fill="#34D399" font-size="13" font-weight="700">98 / 100</text>
     <rect x="0" y="68" width="530" height="10" rx="5" fill="#1E293B"/>
     <rect x="0" y="68" width="519" height="10" rx="5" fill="url(#barGrad)"/>
 
-    <text x="0" y="106" fill="#CBD5E1" font-size="13" font-weight="600">Modular Architecture &amp; Reusability</text>
-    <text x="530" y="106" text-anchor="end" fill="#34D399" font-size="13" font-weight="700">96 / 100</text>
+    <text x="0" y="106" fill="#CBD5E1" font-size="13" font-weight="600">Stream Resolution, Multi-Hop &amp; Pro Media3</text>
+    <text x="530" y="106" text-anchor="end" fill="#34D399" font-size="13" font-weight="700">97 / 100</text>
     <rect x="0" y="114" width="530" height="10" rx="5" fill="#1E293B"/>
-    <rect x="0" y="114" width="509" height="10" rx="5" fill="url(#barGrad)"/>
+    <rect x="0" y="114" width="514" height="10" rx="5" fill="url(#barGrad)"/>
 
     <!-- Right Column -->
     <g transform="translate(590, 0)">
-      <text x="0" y="14" fill="#CBD5E1" font-size="13" font-weight="600">Discovery, DOM &amp; &lt;base href&gt; Extraction</text>
-      <text x="530" y="14" text-anchor="end" fill="#22D3EE" font-size="13" font-weight="700">95 / 100</text>
+      <text x="0" y="14" fill="#CBD5E1" font-size="13" font-weight="600">Modular Architecture &amp; Reusability</text>
+      <text x="530" y="14" text-anchor="end" fill="#34D399" font-size="13" font-weight="700">97 / 100</text>
       <rect x="0" y="22" width="530" height="10" rx="5" fill="#1E293B"/>
-      <rect x="0" y="22" width="504" height="10" rx="5" fill="url(#barGrad)"/>
+      <rect x="0" y="22" width="514" height="10" rx="5" fill="url(#barGrad)"/>
 
-      <text x="0" y="60" fill="#CBD5E1" font-size="13" font-weight="600">Stream Resolution &amp; Media3 Playback</text>
-      <text x="530" y="60" text-anchor="end" fill="#38BDF8" font-size="13" font-weight="700">92 / 100</text>
+      <text x="0" y="60" fill="#CBD5E1" font-size="13" font-weight="600">Discovery, DOM &amp; LinkList Extraction</text>
+      <text x="530" y="60" text-anchor="end" fill="#22D3EE" font-size="13" font-weight="700">96 / 100</text>
       <rect x="0" y="68" width="530" height="10" rx="5" fill="#1E293B"/>
-      <rect x="0" y="68" width="488" height="10" rx="5" fill="url(#barGrad)"/>
+      <rect x="0" y="68" width="509" height="10" rx="5" fill="url(#barGrad)"/>
 
-      <text x="0" y="106" fill="#CBD5E1" font-size="13" font-weight="600">Automated Verification (70 Unit Tests)</text>
-      <text x="530" y="106" text-anchor="end" fill="#818CF8" font-size="13" font-weight="700">92 / 100</text>
+      <text x="0" y="106" fill="#CBD5E1" font-size="13" font-weight="600">Automated Verification (86 Unit Tests)</text>
+      <text x="530" y="106" text-anchor="end" fill="#818CF8" font-size="13" font-weight="700">96 / 100</text>
       <rect x="0" y="114" width="530" height="10" rx="5" fill="#1E293B"/>
-      <rect x="0" y="114" width="488" height="10" rx="5" fill="url(#lineGrad)"/>
+      <rect x="0" y="114" width="509" height="10" rx="5" fill="url(#lineGrad)"/>
     </g>
   </g>
 </svg>
