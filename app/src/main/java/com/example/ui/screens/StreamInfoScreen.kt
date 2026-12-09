@@ -1,9 +1,6 @@
 package com.example.ui.screens
 
-import android.net.Uri
-import androidx.annotation.OptIn
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,7 +9,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -43,39 +39,18 @@ import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
-import androidx.lifecycle.Lifecycle
-import androidx.lifecycle.LifecycleEventObserver
-import androidx.lifecycle.compose.LocalLifecycleOwner
-import androidx.media3.common.C
-import androidx.media3.common.MediaItem
-import androidx.media3.common.MimeTypes
-import androidx.media3.common.PlaybackException
-import androidx.media3.common.Player
-import androidx.media3.common.util.UnstableApi
-import androidx.media3.datasource.okhttp.OkHttpDataSource
-import androidx.media3.exoplayer.ExoPlayer
-import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
-import androidx.media3.ui.PlayerView
 import com.example.R
 import com.example.ui.components.EndpointFallbackCard
 import com.example.ui.components.LiveWebViewStreamSniffer
+import com.example.ui.components.ProMedia3Player
 import com.example.ui.components.StudioEmptyState
 import com.example.ui.components.StudioSectionHeader
 import com.example.ui.components.StudioTagChip
@@ -92,7 +67,6 @@ import com.vertex.providerengine.models.StreamFormat
 import com.vertex.providerengine.parser.DeepStreamExtractor
 import okhttp3.OkHttpClient
 
-@OptIn(UnstableApi::class)
 @Composable
 fun StreamInfoScreen(
     uiState: MediaDetailUiState,
@@ -106,6 +80,7 @@ fun StreamInfoScreen(
     onPlayCapturedInMedia3: (MediaStream) -> Unit,
     onRetryDeepScan: () -> Unit,
     onSyncCookies: (String, String?) -> Unit = { _, _ -> },
+    onFailoverStreamSelected: (MediaStream) -> Unit = {},
     onSearchTitle: (String) -> Unit = {}
 ) {
     val selected = uiState.selectedStream
@@ -214,12 +189,17 @@ fun StreamInfoScreen(
                                 if (selected.drmInformation?.isProtected == true) {
                                     DrmProtectedViewportCard(stream = selected)
                                 } else {
-                                    EmbeddedMedia3Player(
+                                    ProMedia3Player(
                                         stream = selected,
+                                        allPlayableStreams = playableStreams,
+                                        mediaTitle = mediaTitle,
+                                        sourcePageUrl = uiState.currentContentUrl,
                                         okHttpClient = okHttpClient,
                                         onSwitchToLiveSniffer = {
                                             onSetViewportMode(StreamViewportMode.LIVE_SNIFFER)
-                                        }
+                                        },
+                                        onFailoverStreamSelected = onFailoverStreamSelected,
+                                        onSyncCookies = onSyncCookies
                                     )
                                 }
                             }
@@ -377,140 +357,6 @@ private fun DrmProtectedViewportCard(stream: MediaStream) {
     }
 }
 
-@OptIn(UnstableApi::class)
-@Composable
-private fun EmbeddedMedia3Player(
-    stream: MediaStream,
-    okHttpClient: OkHttpClient,
-    onSwitchToLiveSniffer: () -> Unit
-) {
-    val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    var playbackError by remember(stream.url) { mutableStateOf<String?>(null) }
-
-    val exoPlayer = remember(stream.url, stream.headers) {
-        val userAgentHeader = stream.headers.entries
-            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
-            ?.value
-        val nonUaHeaders = stream.headers.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
-
-        val dataSourceFactory = OkHttpDataSource.Factory(okHttpClient).apply {
-            if (!userAgentHeader.isNullOrBlank()) {
-                setUserAgent(userAgentHeader)
-            }
-            if (nonUaHeaders.isNotEmpty()) {
-                setDefaultRequestProperties(nonUaHeaders)
-            }
-        }
-        val mediaSourceFactory = DefaultMediaSourceFactory(dataSourceFactory)
-        ExoPlayer.Builder(context)
-            .setMediaSourceFactory(mediaSourceFactory)
-            .build()
-    }
-
-    LaunchedEffect(exoPlayer, stream.url, stream.subtitles) {
-        playbackError = null
-        val builder = MediaItem.Builder().setUri(stream.url)
-        when (stream.format) {
-            StreamFormat.HLS -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-            StreamFormat.DASH -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
-            else -> Unit
-        }
-        if (stream.subtitles.isNotEmpty()) {
-            val subtitleConfigs = stream.subtitles.map { track ->
-                val mime = track.mimeType ?: if (track.url.contains(".srt", ignoreCase = true)) {
-                    MimeTypes.APPLICATION_SUBRIP
-                } else {
-                    MimeTypes.TEXT_VTT
-                }
-                MediaItem.SubtitleConfiguration.Builder(Uri.parse(track.url))
-                    .setMimeType(mime)
-                    .setLanguage(track.language)
-                    .setLabel(track.label)
-                    .setSelectionFlags(C.SELECTION_FLAG_DEFAULT)
-                    .build()
-            }
-            builder.setSubtitleConfigurations(subtitleConfigs)
-        }
-        exoPlayer.setMediaItem(builder.build())
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
-    }
-
-    DisposableEffect(exoPlayer, lifecycleOwner) {
-        val listener = object : Player.Listener {
-            override fun onPlayerError(error: PlaybackException) {
-                playbackError = "Playback error (${error.errorCodeName}): ${error.message ?: "Stream could not be played directly."}"
-            }
-        }
-        val lifecycleObserver = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP) {
-                exoPlayer.pause()
-            }
-        }
-        exoPlayer.addListener(listener)
-        lifecycleOwner.lifecycle.addObserver(lifecycleObserver)
-        onDispose {
-            lifecycleOwner.lifecycle.removeObserver(lifecycleObserver)
-            exoPlayer.removeListener(listener)
-            exoPlayer.release()
-        }
-    }
-
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Surface(
-            shape = MaterialTheme.shapes.large,
-            color = Color.Black,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline)
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
-                    .clip(MaterialTheme.shapes.large)
-                    .background(Color.Black)
-                    .testTag("embedded_media3_player")
-            ) {
-                AndroidView(
-                    factory = { ctx ->
-                        PlayerView(ctx).apply {
-                            player = exoPlayer
-                            useController = true
-                        }
-                    },
-                    update = { view ->
-                        if (view.player !== exoPlayer) {
-                            view.player = exoPlayer
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        }
-
-        playbackError?.let { err ->
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                StudioWarningBanner(message = err, isError = true)
-                OutlinedButton(
-                    onClick = onSwitchToLiveSniffer,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .testTag("playback_error_open_sniffer_button")
-                ) {
-                    Icon(
-                        imageVector = Icons.Default.Radar,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "Try Live WebView Sniffer & Capture Fresh Token",
-                        modifier = Modifier.padding(start = 6.dp)
-                    )
-                }
-            }
-        }
-    }
-}
 
 @kotlin.OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -604,6 +450,17 @@ private fun StreamInspectorCard(
                     text = stream.format.name,
                     contentColor = if (isEmbed) TelemetryWarning else MaterialTheme.colorScheme.primary
                 )
+                if (stream.isVerified == true) {
+                    StudioTagChip(
+                        text = "VERIFIED",
+                        contentColor = TelemetryVerified
+                    )
+                } else if (stream.isVerified == false) {
+                    StudioTagChip(
+                        text = stream.verifiedHttpStatus?.let { "HTTP $it" } ?: "UNAVAILABLE",
+                        contentColor = TelemetryWarning
+                    )
+                }
                 stream.sourceOrigin?.let { origin ->
                     StudioTagChip(
                         text = origin.replace('_', ' '),
@@ -623,6 +480,14 @@ private fun StreamInspectorCard(
                         contentColor = TelemetryWarning
                     )
                 }
+            }
+
+            stream.probeNote?.takeIf { it.isNotBlank() }?.let { note ->
+                Text(
+                    text = note,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (stream.isVerified == true) TelemetryVerified else TelemetryWarning
+                )
             }
 
             Text(

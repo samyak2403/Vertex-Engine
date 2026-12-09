@@ -187,6 +187,198 @@ class RequestManager(
         )
     }
 
+    data class StreamByteProbeResult(
+        val finalUrl: String,
+        val statusCode: Int?,
+        val contentType: String?,
+        val sampleBytes: ByteArray = ByteArray(0),
+        val effectiveHeaders: Map<String, String> = emptyMap(),
+        val reachedServer: Boolean = false,
+        val errorMessage: String? = null
+    )
+
+    /**
+     * Performs a fast, bounded, SSRF-validated byte probe (up to [maxProbeBytes]) on a candidate
+     * media stream URL using manual hop-by-hop redirect validation. Never rejects binary video
+     * MIME types so callers can verify reachability, detect HTML soft-404s, sniff magic bytes,
+     * and parse HLS/DASH manifests safely.
+     */
+    suspend fun probeStreamHead(
+        url: String,
+        policy: NetworkSecurityPolicy = NetworkSecurityPolicy(),
+        customHeaders: Map<String, String> = emptyMap(),
+        maxProbeBytes: Int = 16_384,
+        timeoutMs: Long = 4_500L
+    ): StreamByteProbeResult = withContext(Dispatchers.IO) {
+        val initialValidation = UrlValidator.validate(url, policy)
+        val normalizedStart = when (initialValidation) {
+            is UrlValidationResult.Invalid -> {
+                return@withContext StreamByteProbeResult(
+                    finalUrl = url,
+                    statusCode = null,
+                    contentType = null,
+                    reachedServer = false,
+                    errorMessage = initialValidation.reason
+                )
+            }
+            is UrlValidationResult.Valid -> initialValidation.normalized.requestUrl
+        }
+
+        val probeClient = httpClient.newBuilder()
+            .connectTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .readTimeout(timeoutMs, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .callTimeout(timeoutMs + 1_500L, java.util.concurrent.TimeUnit.MILLISECONDS)
+            .build()
+
+        val sanitizedHeaders = sanitizeHeaders(customHeaders)
+
+        fun runSingleProbe(
+            headersToUse: Map<String, String>,
+            useRangeHeader: Boolean
+        ): StreamByteProbeResult {
+            var currentUrl = normalizedStart
+            for (hop in 0..policy.maxRedirects) {
+                val validation = UrlValidator.validate(currentUrl, policy)
+                if (validation is UrlValidationResult.Invalid) {
+                    return StreamByteProbeResult(
+                        finalUrl = currentUrl,
+                        statusCode = null,
+                        contentType = null,
+                        effectiveHeaders = headersToUse,
+                        reachedServer = false,
+                        errorMessage = validation.reason
+                    )
+                }
+
+                val builder = Request.Builder()
+                    .url(currentUrl)
+                    .header("User-Agent", HttpClientFactory.DEFAULT_USER_AGENT)
+                    .header("Accept", "*/*")
+
+                if (useRangeHeader) {
+                    builder.header("Range", "bytes=0-${(maxProbeBytes - 1).coerceAtLeast(1023)}")
+                }
+
+                headersToUse.forEach { (k, v) ->
+                    builder.header(k, v)
+                }
+
+                probeClient.newCall(builder.build()).execute().use { response ->
+                    val code = response.code
+                    if (code in setOf(301, 302, 303, 307, 308)) {
+                        val location = response.header("Location")
+                            ?: return StreamByteProbeResult(
+                                finalUrl = currentUrl,
+                                statusCode = code,
+                                contentType = response.header("Content-Type"),
+                                effectiveHeaders = headersToUse,
+                                reachedServer = true
+                            )
+                        val resolvedNext = DomainNormalizer.resolveRelativeUrl(currentUrl, location)
+                            ?: return StreamByteProbeResult(
+                                finalUrl = currentUrl,
+                                statusCode = code,
+                                contentType = null,
+                                effectiveHeaders = headersToUse,
+                                reachedServer = false,
+                                errorMessage = "Unsafe redirect target"
+                            )
+                        if (currentUrl.startsWith("https://") && resolvedNext.startsWith("http://") && !policy.allowHttp) {
+                            return StreamByteProbeResult(
+                                finalUrl = resolvedNext,
+                                statusCode = code,
+                                contentType = null,
+                                effectiveHeaders = headersToUse,
+                                reachedServer = false,
+                                errorMessage = "Blocked HTTPS to HTTP redirect"
+                            )
+                        }
+                        if (hop == policy.maxRedirects) {
+                            return StreamByteProbeResult(
+                                finalUrl = resolvedNext,
+                                statusCode = code,
+                                contentType = null,
+                                effectiveHeaders = headersToUse,
+                                reachedServer = true,
+                                errorMessage = "Too many redirects"
+                            )
+                        }
+                        currentUrl = resolvedNext
+                        return@use
+                    }
+
+                    val contentType = response.header("Content-Type")
+                    val bytes = if (code in 200..299) {
+                        val out = ByteArrayOutputStream()
+                        val buf = ByteArray(4096)
+                        response.body?.byteStream()?.use { stream ->
+                            var remaining = maxProbeBytes
+                            while (remaining > 0) {
+                                val read = stream.read(buf, 0, minOf(buf.size, remaining))
+                                if (read == -1) break
+                                out.write(buf, 0, read)
+                                remaining -= read
+                            }
+                        }
+                        out.toByteArray()
+                    } else {
+                        ByteArray(0)
+                    }
+
+                    return StreamByteProbeResult(
+                        finalUrl = currentUrl,
+                        statusCode = code,
+                        contentType = contentType,
+                        sampleBytes = bytes,
+                        effectiveHeaders = headersToUse,
+                        reachedServer = true
+                    )
+                }
+            }
+            return StreamByteProbeResult(
+                finalUrl = currentUrl,
+                statusCode = null,
+                contentType = null,
+                effectiveHeaders = headersToUse,
+                reachedServer = false,
+                errorMessage = "Redirect loop"
+            )
+        }
+
+        try {
+            var res = runSingleProbe(sanitizedHeaders, useRangeHeader = true)
+            // Some HLS/MP4 edge servers reject Range with 416/405/400; retry with capped plain GET
+            if (res.statusCode in setOf(400, 405, 416)) {
+                res = runSingleProbe(sanitizedHeaders, useRangeHeader = false)
+            }
+            // If CDN rejected with 401/403, test stripping Origin first, then stripping both Origin & Referer
+            if (res.statusCode in setOf(401, 403)) {
+                val withoutOrigin = sanitizedHeaders.filterKeys { !it.equals("Origin", ignoreCase = true) }
+                if (withoutOrigin.size < sanitizedHeaders.size) {
+                    val alt1 = runSingleProbe(withoutOrigin, useRangeHeader = true)
+                    if (alt1.statusCode in 200..299) return@withContext alt1
+                }
+                val bareUaOnly = sanitizedHeaders.filterKeys { it.equals("User-Agent", ignoreCase = true) }
+                if (bareUaOnly.size < sanitizedHeaders.size) {
+                    val alt2 = runSingleProbe(bareUaOnly, useRangeHeader = true)
+                    if (alt2.statusCode in 200..299) return@withContext alt2
+                }
+            }
+            res
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            StreamByteProbeResult(
+                finalUrl = normalizedStart,
+                statusCode = null,
+                contentType = null,
+                effectiveHeaders = sanitizedHeaders,
+                reachedServer = false,
+                errorMessage = e.message
+            )
+        }
+    }
+
     private fun executeWithManualRedirects(
         startUrl: String,
         policy: NetworkSecurityPolicy,

@@ -475,6 +475,7 @@ fun VertexEngineApp(
                         onPlayCapturedInMedia3 = detailViewModel::playCapturedInMedia3,
                         onRetryDeepScan = detailViewModel::retryDeepStreamScan,
                         onSyncCookies = detailViewModel::syncLiveBrowserCookies,
+                        onFailoverStreamSelected = detailViewModel::onFailoverStreamSelected,
                         onSearchTitle = { query ->
                             if (query.isNotBlank()) {
                                 browserViewModel.onSearchQueryChange(query)

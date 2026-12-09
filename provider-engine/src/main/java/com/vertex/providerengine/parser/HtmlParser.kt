@@ -27,6 +27,7 @@ data class HtmlParseBundle(
     val extractedPosts: List<MediaPost>,
     val extractedStreams: List<MediaStream>,
     val embedCandidates: List<EmbedCandidate> = emptyList(),
+    val extensionlessStreamCandidates: List<String> = emptyList(),
     val looksLikeUnrenderedSpaShell: Boolean,
     val effectiveBaseUrl: String = ""
 )
@@ -116,6 +117,7 @@ object HtmlParser {
             extractedPosts = mergedPosts,
             extractedStreams = mergedStreams,
             embedCandidates = allEmbeds,
+            extensionlessStreamCandidates = deepResult.extensionlessCandidates,
             looksLikeUnrenderedSpaShell = looksLikeSpaShell,
             effectiveBaseUrl = effectiveBase
         )

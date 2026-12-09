@@ -98,6 +98,9 @@ fun LiveWebViewStreamSniffer(
     val mainHandler = remember { Handler(Looper.getMainLooper()) }
     val policy = remember(allowHttp) { NetworkSecurityPolicy(allowHttp = allowHttp) }
     val seenUrls = remember(targetUrl) { CopyOnWriteArraySet<String>() }
+    val capturedSubtitles = remember(targetUrl) {
+        java.util.concurrent.ConcurrentHashMap<String, com.vertex.providerengine.models.SubtitleTrack>()
+    }
 
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     var loadProgress by remember { mutableIntStateOf(0) }
@@ -126,6 +129,13 @@ fun LiveWebViewStreamSniffer(
                         if (UrlValidator.validate(resolved, policy) !is UrlValidationResult.Valid) continue
                         val format = DeepStreamExtractor.classifyStreamFormat(resolved)
                         if (DeepStreamExtractor.isPlayableDirectFormat(format)) {
+                            try {
+                                val streamCookie = CookieManager.getInstance().getCookie(resolved)
+                                if (!streamCookie.isNullOrBlank()) {
+                                    latestOnSyncCookies(resolved, streamCookie)
+                                }
+                            } catch (_: Exception) {
+                            }
                             val captured = MediaStream(
                                 id = "live_dom_${resolved.hashCode()}",
                                 server = "Live Captured ${format.name}",
@@ -136,9 +146,14 @@ fun LiveWebViewStreamSniffer(
                                     sourcePageUrl = currentLoadedUrl,
                                     userAgent = userAgent
                                 ),
+                                subtitles = capturedSubtitles.values.toList(),
                                 sourceOrigin = "LIVE_SNIFF"
                             )
                             latestOnStreamCaptured(captured)
+                        } else {
+                            DeepStreamExtractor.classifySubtitleTrack(resolved)?.let { sub ->
+                                capturedSubtitles.putIfAbsent(resolved, sub)
+                            }
                         }
                     }
                 } catch (_: Exception) {
@@ -357,6 +372,10 @@ fun LiveWebViewStreamSniffer(
                                         if (!url.isNullOrBlank()) {
                                             currentLoadedUrl = url
                                         }
+                                        try {
+                                            view?.evaluateJavascript(LIVE_NET_HOOK_INIT_JS, null)
+                                        } catch (_: Exception) {
+                                        }
                                     }
 
                                     override fun onPageFinished(view: WebView?, url: String?) {
@@ -411,6 +430,11 @@ fun LiveWebViewStreamSniffer(
                                                 userAgent = userAgent,
                                                 existingHeaders = allowedHeaders
                                             )
+                                            val streamCookie = try {
+                                                CookieManager.getInstance().getCookie(reqUrl)
+                                            } catch (_: Exception) {
+                                                null
+                                            }
                                             val captured = MediaStream(
                                                 id = "live_net_${reqUrl.hashCode()}",
                                                 server = "Live Captured ${format.name}",
@@ -418,10 +442,18 @@ fun LiveWebViewStreamSniffer(
                                                 quality = DeepStreamExtractor.inferQualityFromUrl(reqUrl),
                                                 format = format,
                                                 headers = playbackHeaders,
+                                                subtitles = capturedSubtitles.values.toList(),
                                                 sourceOrigin = "LIVE_SNIFF"
                                             )
                                             mainHandler.post {
+                                                if (!streamCookie.isNullOrBlank()) {
+                                                    latestOnSyncCookies(reqUrl, streamCookie)
+                                                }
                                                 latestOnStreamCaptured(captured)
+                                            }
+                                        } else {
+                                            DeepStreamExtractor.classifySubtitleTrack(reqUrl, accept)?.let { sub ->
+                                                capturedSubtitles.putIfAbsent(reqUrl, sub)
                                             }
                                         }
 
@@ -523,6 +555,39 @@ private val AD_REDIRECT_TOKENS = listOf(
     "adservice.google", "taboola.com", "outbrain.com", "mgid.com", "clickadu.", "juicyads."
 )
 
+private val LIVE_NET_HOOK_INIT_JS = """
+    (function() {
+      try {
+        if (window.__vertexLiveHookInstalled) return;
+        window.__vertexLiveHookInstalled = true;
+        window.__vertexLiveObservedUrls = window.__vertexLiveObservedUrls || [];
+        function rec(u) {
+          if (!u || typeof u !== 'string') return;
+          if (window.__vertexLiveObservedUrls.length < 120 && window.__vertexLiveObservedUrls.indexOf(u) === -1) {
+            window.__vertexLiveObservedUrls.push(u);
+          }
+        }
+        if (window.fetch) {
+          var origFetch = window.fetch;
+          window.fetch = function(input) {
+            try {
+              var u = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+              rec(u);
+            } catch (e) {}
+            return origFetch.apply(this, arguments);
+          };
+        }
+        if (window.XMLHttpRequest && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
+          var origOpen = XMLHttpRequest.prototype.open;
+          XMLHttpRequest.prototype.open = function(method, url) {
+            try { rec(typeof url === 'string' ? url : String(url || '')); } catch (e) {}
+            return origOpen.apply(this, arguments);
+          };
+        }
+      } catch (err) {}
+    })();
+""".trimIndent()
+
 private val LIVE_MEDIA_PROBE_JS = """
     (function() {
       try {
@@ -537,7 +602,7 @@ private val LIVE_MEDIA_PROBE_JS = """
         function scanRoot(root, depth) {
           if (!root || depth > 3) return;
           try {
-            root.querySelectorAll('video, audio, source').forEach(function(el) {
+            root.querySelectorAll('video, audio, source, track').forEach(function(el) {
               addUrl(el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file') || el.getAttribute('data-hls'));
             });
             root.querySelectorAll('iframe').forEach(function(fr) {
@@ -553,12 +618,18 @@ private val LIVE_MEDIA_PROBE_JS = """
         }
         scanRoot(document, 0);
         try {
+          if (Array.isArray(window.__vertexLiveObservedUrls)) {
+            window.__vertexLiveObservedUrls.forEach(addUrl);
+          }
+        } catch (hkErr) {}
+        try {
           if (typeof window.jwplayer === 'function') {
             var jw = window.jwplayer();
             if (jw && typeof jw.getPlaylist === 'function') {
               (jw.getPlaylist() || []).forEach(function(item) {
                 addUrl(item.file);
                 (item.sources || []).forEach(function(s) { addUrl(s.file || s.src); });
+                (item.tracks || []).forEach(function(t) { addUrl(t.file || t.src); });
               });
             }
           }
@@ -576,18 +647,28 @@ private val LIVE_MEDIA_PROBE_JS = """
         try {
           if (window.player) {
             if (typeof window.player.source === 'string') addUrl(window.player.source);
+            if (typeof window.player.url === 'string') addUrl(window.player.url);
             if (window.player.source && window.player.source.sources) {
               window.player.source.sources.forEach(function(s) { addUrl(s.src || s.file); });
             }
             if (typeof window.player.currentSrc === 'function') addUrl(window.player.currentSrc());
+            if (typeof window.player.getAssetUri === 'function') addUrl(window.player.getAssetUri());
           }
         } catch (pErr) {}
+        try {
+          if (window.art && typeof window.art.url === 'string') addUrl(window.art.url);
+          if (window.Artplayer && Array.isArray(window.Artplayer.instances)) {
+            window.Artplayer.instances.forEach(function(inst) { if (inst && inst.url) addUrl(inst.url); });
+          }
+          if (window.hls && window.hls.url) addUrl(window.hls.url);
+          if (window.dashPlayer && typeof window.dashPlayer.getSource === 'function') addUrl(window.dashPlayer.getSource());
+        } catch (extErr) {}
         if (window.performance && performance.getEntriesByType) {
           performance.getEntriesByType('resource').forEach(function(e) {
             if (e && e.name) addUrl(e.name);
           });
         }
-        return JSON.stringify(found.slice(0, 80));
+        return JSON.stringify(found.slice(0, 100));
       } catch (err) {
         return '[]';
       }

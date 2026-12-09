@@ -22,7 +22,8 @@ data class ExtractedDetailBundle(
     val metadata: MediaMetadata,
     val episodes: List<Episode>,
     val streams: List<MediaStream>,
-    val embedCandidates: List<EmbedCandidate> = emptyList()
+    val embedCandidates: List<EmbedCandidate> = emptyList(),
+    val extensionlessStreamCandidates: List<String> = emptyList()
 )
 
 class MetadataExtractor {
@@ -238,7 +239,8 @@ class MetadataExtractor {
             metadata = metadata,
             episodes = episodes,
             streams = streams,
-            embedCandidates = bundle.embedCandidates
+            embedCandidates = bundle.embedCandidates,
+            extensionlessStreamCandidates = bundle.extensionlessStreamCandidates
         )
     }
 

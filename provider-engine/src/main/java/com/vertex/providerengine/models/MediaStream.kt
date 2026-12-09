@@ -39,5 +39,10 @@ data class MediaStream(
     val subtitles: List<SubtitleTrack> = emptyList(),
     val isLive: Boolean = false,
     val drmInformation: DrmInformation? = null,
-    val sourceOrigin: String? = null
+    val sourceOrigin: String? = null,
+    val isVerified: Boolean? = null,
+    val verifiedHttpStatus: Int? = null,
+    val resolutionHeight: Int? = null,
+    val bitrateKbps: Int? = null,
+    val probeNote: String? = null
 )

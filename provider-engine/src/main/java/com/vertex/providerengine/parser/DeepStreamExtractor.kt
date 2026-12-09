@@ -21,7 +21,8 @@ data class DeepStreamExtractionResult(
     val streams: List<MediaStream> = emptyList(),
     val embedCandidates: List<EmbedCandidate> = emptyList(),
     val subtitles: List<SubtitleTrack> = emptyList(),
-    val traceNotes: List<String> = emptyList()
+    val traceNotes: List<String> = emptyList(),
+    val extensionlessCandidates: List<String> = emptyList()
 )
 
 /**
@@ -164,9 +165,10 @@ object DeepStreamExtractor {
 
         // Explicit MIME type detection works even for extensionless CDN URLs
         when {
-            mime.contains("mpegurl") || mime.contains("application/vnd.apple.mpegurl") -> return StreamFormat.HLS
+            mime.contains("mpegurl") || mime.contains("application/vnd.apple.mpegurl") || mime.contains("x-mpegurl") -> return StreamFormat.HLS
             mime.contains("dash+xml") || mime.contains("application/dash") -> return StreamFormat.DASH
-            mime.contains("video/mp4") || mime.contains("video/quicktime") || mime.contains("video/x-matroska") -> return StreamFormat.MP4
+            mime.contains("video/mp4") || mime.contains("video/quicktime") || mime.contains("video/x-matroska") ||
+                mime.contains("video/x-m4v") || mime.contains("video/3gpp") -> return StreamFormat.MP4
             mime.contains("video/webm") -> return StreamFormat.WEBM
             mime.startsWith("audio/") -> return StreamFormat.AUDIO
         }
@@ -184,14 +186,99 @@ object DeepStreamExtractor {
                 cleanPath.endsWith(".ogg") || cleanPath.endsWith(".opus") || cleanPath.endsWith(".flac") -> StreamFormat.AUDIO
             // Query-string / CDN manifest hints for extensionless stream endpoints
             query.contains(".m3u8") || query.contains("format=m3u8") || query.contains("type=hls") ||
-                (cleanPath.contains("/hls/") && (cleanPath.contains("master") || cleanPath.contains("playlist") || cleanPath.contains("index") || cleanPath.contains("manifest"))) -> StreamFormat.HLS
+                query.contains("format=hls") ||
+                (cleanPath.contains("/hls/") && (cleanPath.contains("master") || cleanPath.contains("playlist") || cleanPath.contains("index") || cleanPath.contains("manifest") || cleanPath.contains("stream"))) -> StreamFormat.HLS
             query.contains(".mpd") || query.contains("format=mpd") || query.contains("type=dash") ||
-                (cleanPath.contains("/dash/") && cleanPath.contains("manifest")) -> StreamFormat.DASH
+                query.contains("format=dash") ||
+                (cleanPath.contains("/dash/") && (cleanPath.contains("manifest") || cleanPath.contains("index") || cleanPath.contains("stream"))) -> StreamFormat.DASH
             query.contains("mime=video%2fmp4") || query.contains("mime=video/mp4") ||
                 (cleanPath.contains("/videoplayback") && !query.contains("mime=audio")) -> StreamFormat.MP4
             query.contains("mime=video%2fwebm") || query.contains("mime=video/webm") -> StreamFormat.WEBM
             query.contains("mime=audio%2f") || query.contains("mime=audio/") -> StreamFormat.AUDIO
             else -> StreamFormat.UNKNOWN
+        }
+    }
+
+    fun isLikelyExtensionlessStreamUrl(url: String): Boolean {
+        val trimmed = url.trim()
+        if (!trimmed.startsWith("http://", ignoreCase = true) && !trimmed.startsWith("https://", ignoreCase = true)) {
+            return false
+        }
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val cleanPath = lower.substringBefore('?').substringBefore('#')
+        if (NON_MEDIA_EXTENSIONS.any { cleanPath.endsWith(it) } ||
+            cleanPath.endsWith(".html") || cleanPath.endsWith(".htm") || cleanPath.endsWith(".php") ||
+            cleanPath.endsWith(".ts") || cleanPath.endsWith(".m4s")
+        ) {
+            return false
+        }
+        if (isBlockedEmbedUrl(trimmed)) return false
+        return cleanPath.contains("/hls") ||
+            cleanPath.contains("/dash") ||
+            cleanPath.contains("/stream") ||
+            cleanPath.contains("/manifest") ||
+            cleanPath.contains("/master") ||
+            cleanPath.contains("/playlist") ||
+            cleanPath.contains("/video/") ||
+            cleanPath.contains("/media/") ||
+            cleanPath.contains("/play/") ||
+            cleanPath.contains("/cdn/") ||
+            lower.contains("token=") ||
+            lower.contains("sig=") ||
+            lower.contains("signature=") ||
+            lower.contains("expires=")
+    }
+
+    fun classifySubtitleTrack(url: String, mimeHint: String? = null, labelHint: String? = null): SubtitleTrack? {
+        val trimmed = url.trim()
+        if (trimmed.isEmpty()) return null
+        val lower = trimmed.lowercase(Locale.ROOT)
+        val cleanPath = lower.substringBefore('?').substringBefore('#')
+        val mime = mimeHint?.lowercase(Locale.ROOT).orEmpty()
+        val resolvedMime = when {
+            cleanPath.endsWith(".vtt") || mime.contains("text/vtt") -> "text/vtt"
+            cleanPath.endsWith(".srt") || mime.contains("subrip") || mime.contains("x-srt") -> "application/x-subrip"
+            cleanPath.endsWith(".ttml") || cleanPath.endsWith(".dfxp") || mime.contains("ttml+xml") -> "application/ttml+xml"
+            else -> return null
+        }
+        val fileName = cleanPath.substringAfterLast('/').take(24)
+        val inferredLang = inferSubtitleLanguage(labelHint ?: fileName)
+        return SubtitleTrack(
+            url = trimmed,
+            language = inferredLang,
+            label = labelHint?.takeIf { it.isNotBlank() } ?: fileName.ifBlank { "Subtitle" },
+            mimeType = resolvedMime
+        )
+    }
+
+    fun parseResolutionHeight(quality: String?): Int? {
+        if (quality.isNullOrBlank()) return null
+        val lower = quality.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("2160") || lower.contains("4k") || lower.contains("uhd") -> 2160
+            lower.contains("1440") || lower.contains("2k") -> 1440
+            lower.contains("1080") || lower.contains("fhd") -> 1080
+            lower.contains("720") || lower == "hd" -> 720
+            lower.contains("540") -> 540
+            lower.contains("480") || lower == "sd" -> 480
+            lower.contains("360") -> 360
+            lower.contains("240") -> 240
+            else -> Regex("""(\d{3,4})p""").find(lower)?.groupValues?.getOrNull(1)?.toIntOrNull()
+        }
+    }
+
+    private fun inferSubtitleLanguage(hint: String): String? {
+        val lower = hint.lowercase(Locale.ROOT)
+        return when {
+            lower.contains("english") || Regex("""(^|[._-])en([._-]|$)""").containsMatchIn(lower) -> "en"
+            lower.contains("spanish") || lower.contains("español") || Regex("""(^|[._-])es([._-]|$)""").containsMatchIn(lower) -> "es"
+            lower.contains("french") || Regex("""(^|[._-])fr([._-]|$)""").containsMatchIn(lower) -> "fr"
+            lower.contains("german") || Regex("""(^|[._-])de([._-]|$)""").containsMatchIn(lower) -> "de"
+            lower.contains("hindi") || Regex("""(^|[._-])hi([._-]|$)""").containsMatchIn(lower) -> "hi"
+            lower.contains("japanese") || Regex("""(^|[._-])ja|jp([._-]|$)""").containsMatchIn(lower) -> "ja"
+            lower.contains("arabic") || Regex("""(^|[._-])ar([._-]|$)""").containsMatchIn(lower) -> "ar"
+            lower.contains("portuguese") || Regex("""(^|[._-])pt([._-]|$)""").containsMatchIn(lower) -> "pt"
+            else -> null
         }
     }
 
@@ -259,6 +346,7 @@ object DeepStreamExtractor {
         val defaultHeaders = buildPlaybackHeaders(baseUrl, userAgent)
         val streams = mutableListOf<MediaStream>()
         val embedCandidates = mutableListOf<EmbedCandidate>()
+        val extensionlessCandidates = linkedSetOf<String>()
         val traceNotes = mutableListOf<String>()
 
         // 1. Subtitles from HTML5 <track> + script .vtt/.srt references
@@ -440,9 +528,9 @@ object DeepStreamExtractor {
             }
         }
 
-        // Player config key/value pairs (supports relative /hls/master.m3u8 & explicit video keys)
+        // Player config key/value pairs (supports relative /hls/master.m3u8, explicit video keys & extensionless CDN URLs)
         (PLAYER_CONFIG_URL_REGEX.findAll(unescaped) + LOAD_SOURCE_REGEX.findAll(unescaped))
-            .take(30)
+            .take(36)
             .forEachIndexed { idx, match ->
                 val rawCandidate = match.groupValues.getOrNull(1)?.trim().orEmpty()
                 if (rawCandidate.isEmpty() || rawCandidate.startsWith("data:") || rawCandidate.startsWith("blob:")) {
@@ -464,6 +552,8 @@ object DeepStreamExtractor {
                             sourceOrigin = originTag
                         )
                     )
+                } else if (isLikelyExtensionlessStreamUrl(resolved)) {
+                    extensionlessCandidates.add(resolved)
                 }
             }
 
@@ -597,7 +687,10 @@ object DeepStreamExtractor {
                 .distinctBy { it.url }
                 .sortedByDescending { it.priority },
             subtitles = subtitles,
-            traceNotes = traceNotes
+            traceNotes = traceNotes,
+            extensionlessCandidates = extensionlessCandidates
+                .filterNot { cand -> streams.any { it.url == cand } }
+                .take(6)
         )
     }
 
@@ -681,11 +774,19 @@ object DeepStreamExtractor {
             .distinctBy { it.url }
             .sortedWith(
                 compareBy<MediaStream>(
+                    { if (it.drmInformation?.isProtected == true) 1 else 0 },
+                    { verificationRank(it.isVerified) },
                     { streamFormatRank(it.format) },
-                    { originRank(it.sourceOrigin) },
-                    { if (it.drmInformation?.isProtected == true) 1 else 0 }
+                    { -(it.resolutionHeight ?: parseResolutionHeight(it.quality) ?: 0) },
+                    { originRank(it.sourceOrigin) }
                 )
             )
+    }
+
+    private fun verificationRank(isVerified: Boolean?): Int = when (isVerified) {
+        true -> 0
+        null -> 1
+        false -> 2
     }
 
     private fun streamFormatRank(format: StreamFormat): Int = when (format) {

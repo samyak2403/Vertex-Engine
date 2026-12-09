@@ -28,6 +28,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
 import kotlin.coroutines.resume
 
+import com.vertex.providerengine.models.SubtitleTrack
+
 data class ObservedMediaRequest(
     val url: String,
     val headers: Map<String, String> = emptyMap(),
@@ -40,6 +42,7 @@ data class SpaRenderResult(
     val observedJsonEndpoints: List<String> = emptyList(),
     val observedManifestUrls: List<String> = emptyList(),
     val observedMediaRequests: List<ObservedMediaRequest> = emptyList(),
+    val observedSubtitleTracks: List<SubtitleTrack> = emptyList(),
     val discoveredEmbedUrls: List<String> = emptyList(),
     val blockedRequestsCount: Int = 0,
     val finalUrl: String? = null,
@@ -78,6 +81,7 @@ class AndroidSandboxedWebViewRenderer(
         val normalizedPageUrl = initialCheck.normalized.requestUrl
         val observedJsonUrls = CopyOnWriteArraySet<String>()
         val observedMediaMap = ConcurrentHashMap<String, ObservedMediaRequest>()
+        val observedSubtitleMap = ConcurrentHashMap<String, SubtitleTrack>()
         val discoveredEmbeds = CopyOnWriteArraySet<String>()
         var blockedCount = 0
         var webView: WebView? = null
@@ -164,19 +168,24 @@ class AndroidSandboxedWebViewRenderer(
                                     )
                                 )
                             } else {
-                                val lower = reqUrl.substringBefore('?').lowercase(Locale.ROOT)
-                                when {
-                                    lower.endsWith(".json") ||
-                                        lower.contains("/api/") ||
-                                        lower.contains("/graphql") ||
-                                        lower.contains("/wp-json/") ||
-                                        accept.contains("application/json") -> {
-                                        observedJsonUrls.add(reqUrl)
-                                    }
-                                    lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
-                                        lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".woff2") ||
-                                        lower.endsWith(".ttf") || lower.endsWith(".svg") -> {
-                                        return emptyBlockedResponse()
+                                val subtitleTrack = DeepStreamExtractor.classifySubtitleTrack(reqUrl, accept)
+                                if (subtitleTrack != null) {
+                                    observedSubtitleMap.putIfAbsent(reqUrl, subtitleTrack)
+                                } else {
+                                    val lower = reqUrl.substringBefore('?').lowercase(Locale.ROOT)
+                                    when {
+                                        lower.endsWith(".json") ||
+                                            lower.contains("/api/") ||
+                                            lower.contains("/graphql") ||
+                                            lower.contains("/wp-json/") ||
+                                            accept.contains("application/json") -> {
+                                            observedJsonUrls.add(reqUrl)
+                                        }
+                                        lower.endsWith(".png") || lower.endsWith(".jpg") || lower.endsWith(".jpeg") ||
+                                            lower.endsWith(".webp") || lower.endsWith(".gif") || lower.endsWith(".woff2") ||
+                                            lower.endsWith(".ttf") || lower.endsWith(".svg") -> {
+                                            return emptyBlockedResponse()
+                                        }
                                     }
                                 }
                             }
@@ -185,6 +194,10 @@ class AndroidSandboxedWebViewRenderer(
 
                         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                             super.onPageStarted(view, url, favicon)
+                            try {
+                                view?.evaluateJavascript(NETWORK_HOOK_INIT_JS, null)
+                            } catch (_: Exception) {
+                            }
                         }
 
                         override fun onPageFinished(view: WebView?, finishedUrl: String?) {
@@ -246,6 +259,7 @@ class AndroidSandboxedWebViewRenderer(
                     userAgent = userAgent,
                     policy = policy,
                     observedMediaMap = observedMediaMap,
+                    observedSubtitleMap = observedSubtitleMap,
                     discoveredEmbeds = discoveredEmbeds
                 )
             }
@@ -278,6 +292,7 @@ class AndroidSandboxedWebViewRenderer(
                 observedJsonEndpoints = observedJsonUrls.toList().take(10),
                 observedManifestUrls = mediaRequests.map { it.url },
                 observedMediaRequests = mediaRequests,
+                observedSubtitleTracks = observedSubtitleMap.values.toList().take(12),
                 discoveredEmbedUrls = discoveredEmbeds.toList().take(10),
                 blockedRequestsCount = blockedCount,
                 finalUrl = resolvedFinalUrl,
@@ -301,6 +316,7 @@ class AndroidSandboxedWebViewRenderer(
         userAgent: String,
         policy: NetworkSecurityPolicy,
         observedMediaMap: ConcurrentHashMap<String, ObservedMediaRequest>,
+        observedSubtitleMap: ConcurrentHashMap<String, SubtitleTrack>,
         discoveredEmbeds: CopyOnWriteArraySet<String>
     ) {
         try {
@@ -320,6 +336,10 @@ class AndroidSandboxedWebViewRenderer(
                             sourcePageUrl = baseUrl
                         )
                     )
+                } else {
+                    DeepStreamExtractor.classifySubtitleTrack(resolved)?.let { track ->
+                        observedSubtitleMap.putIfAbsent(resolved, track)
+                    }
                 }
             }
             val iframeArray = obj.optJSONArray("iframes") ?: JSONArray()
@@ -375,6 +395,39 @@ class AndroidSandboxedWebViewRenderer(
     }
 
     companion object {
+        private val NETWORK_HOOK_INIT_JS = """
+            (function() {
+              try {
+                if (window.__vertexNetHookInstalled) return;
+                window.__vertexNetHookInstalled = true;
+                window.__vertexObservedUrls = window.__vertexObservedUrls || [];
+                function recordUrl(u) {
+                  if (!u || typeof u !== 'string') return;
+                  if (window.__vertexObservedUrls.length < 120 && window.__vertexObservedUrls.indexOf(u) === -1) {
+                    window.__vertexObservedUrls.push(u);
+                  }
+                }
+                if (window.fetch) {
+                  var origFetch = window.fetch;
+                  window.fetch = function(input) {
+                    try {
+                      var url = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                      recordUrl(url);
+                    } catch (e) {}
+                    return origFetch.apply(this, arguments);
+                  };
+                }
+                if (window.XMLHttpRequest && XMLHttpRequest.prototype && XMLHttpRequest.prototype.open) {
+                  var origOpen = XMLHttpRequest.prototype.open;
+                  XMLHttpRequest.prototype.open = function(method, url) {
+                    try { recordUrl(typeof url === 'string' ? url : String(url || '')); } catch (e) {}
+                    return origOpen.apply(this, arguments);
+                  };
+                }
+              } catch (err) {}
+            })();
+        """.trimIndent()
+
         private val DOM_AND_MEDIA_PROBE_JS = """
             (function() {
               try {
@@ -396,7 +449,7 @@ class AndroidSandboxedWebViewRenderer(
                 function scanRoot(root, depth) {
                   if (!root || depth > 3) return;
                   try {
-                    root.querySelectorAll('video, audio, source').forEach(function(el) {
+                    root.querySelectorAll('video, audio, source, track').forEach(function(el) {
                       addMedia(el.currentSrc || el.src || el.getAttribute('data-src') || el.getAttribute('data-file') || el.getAttribute('data-hls'));
                     });
                     root.querySelectorAll('iframe, embed').forEach(function(el) {
@@ -417,6 +470,11 @@ class AndroidSandboxedWebViewRenderer(
                 }
                 scanRoot(document, 0);
                 try {
+                  if (Array.isArray(window.__vertexObservedUrls)) {
+                    window.__vertexObservedUrls.forEach(addMedia);
+                  }
+                } catch (hookErr) {}
+                try {
                   if (typeof window.jwplayer === 'function') {
                     var jw = window.jwplayer();
                     if (jw && typeof jw.getPlaylist === 'function') {
@@ -425,6 +483,8 @@ class AndroidSandboxedWebViewRenderer(
                         addMedia(pl[p].file);
                         var srcs = pl[p].sources || [];
                         for (var s = 0; s < srcs.length; s++) addMedia(srcs[s].file || srcs[s].src);
+                        var trks = pl[p].tracks || [];
+                        for (var t = 0; t < trks.length; t++) addMedia(trks[t].file || trks[t].src);
                       }
                     }
                   }
@@ -444,18 +504,32 @@ class AndroidSandboxedWebViewRenderer(
                 try {
                   if (window.player) {
                     if (typeof window.player.source === 'string') addMedia(window.player.source);
+                    if (typeof window.player.url === 'string') addMedia(window.player.url);
                     if (window.player.source && window.player.source.sources) {
                       window.player.source.sources.forEach(function(it) { addMedia(it.src || it.file); });
                     }
                     if (typeof window.player.currentSrc === 'function') addMedia(window.player.currentSrc());
+                    if (typeof window.player.getAssetUri === 'function') addMedia(window.player.getAssetUri());
                   }
                 } catch (plyrErr) {}
+                try {
+                  if (window.art && typeof window.art.url === 'string') addMedia(window.art.url);
+                  if (window.Artplayer && Array.isArray(window.Artplayer.instances)) {
+                    window.Artplayer.instances.forEach(function(inst) {
+                      if (inst && inst.url) addMedia(inst.url);
+                    });
+                  }
+                } catch (artErr) {}
+                try {
+                  if (window.hls && window.hls.url) addMedia(window.hls.url);
+                  if (window.dashPlayer && typeof window.dashPlayer.getSource === 'function') addMedia(window.dashPlayer.getSource());
+                } catch (hlsErr) {}
                 if (window.performance && performance.getEntriesByType) {
                   performance.getEntriesByType('resource').forEach(function(e) {
                     if (e && e.name) addMedia(e.name);
                   });
                 }
-                return JSON.stringify({ mediaUrls: media.slice(0, 100), iframes: iframes.slice(0, 20) });
+                return JSON.stringify({ mediaUrls: media.slice(0, 120), iframes: iframes.slice(0, 20) });
               } catch (err) {
                 return JSON.stringify({ mediaUrls: [], iframes: [] });
               }

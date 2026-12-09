@@ -85,4 +85,19 @@
     <string name="fallback_open_live_browser">Open in Live Browser</string>
     <string name="fallback_search_provider">Search Provider</string>
     <string name="fallback_retry">Retry</string>
+    <string name="player_resize_fit">Fit</string>
+    <string name="player_resize_zoom">Zoom</string>
+    <string name="player_resize_fill">Stretch</string>
+    <string name="player_playing_fullscreen">Playing in fullscreen landscape…</string>
+    <string name="player_tracks_label">Audio &amp; CC</string>
+    <string name="player_audio_subs_short">Tracks</string>
+    <string name="player_fullscreen_label">Fullscreen</string>
+    <string name="player_exit_fullscreen">Exit fullscreen</string>
+    <string name="player_open_sniffer_token">Live Sniffer</string>
+    <string name="player_sheet_quality_title">Video Quality</string>
+    <string name="player_quality_auto">Auto (Adaptive)</string>
+    <string name="player_sheet_subtitles_title">Subtitles &amp; Captions</string>
+    <string name="player_subtitles_off">Subtitles Off</string>
+    <string name="player_sheet_audio_title">Audio Track</string>
+    <string name="player_sheet_speed_title">Playback Speed</string>
 </resources>

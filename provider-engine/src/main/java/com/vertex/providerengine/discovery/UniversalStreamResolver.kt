@@ -25,7 +25,8 @@ import org.jsoup.Jsoup
 class UniversalStreamResolver(
     private val requestManager: RequestManager,
     private val metadataExtractor: MetadataExtractor,
-    private val spaRenderer: SpaPageRenderer? = null
+    private val spaRenderer: SpaPageRenderer? = null,
+    private val streamHealthProber: StreamHealthProber = StreamHealthProber(requestManager)
 ) {
 
     suspend fun resolveStreams(
@@ -56,6 +57,7 @@ class UniversalStreamResolver(
         // Stage 2: Fetch primary content page (with UA fallback, HTML/JS redirects & WebView recovery on 403/503/JS challenge)
         val rawStreams = mutableListOf<MediaStream>()
         val allEmbedCandidates = linkedMapOf<String, EmbedCandidate>()
+        val extensionlessCandidates = linkedSetOf<String>()
         var res = fetchWithUaAndRedirectFallback(
             url = contentUrl,
             config = config,
@@ -141,6 +143,7 @@ class UniversalStreamResolver(
                 }
             )
             extracted.embedCandidates.forEach { allEmbedCandidates.putIfAbsent(it.url, it) }
+            extensionlessCandidates.addAll(extracted.extensionlessStreamCandidates)
         } else if (res.data.mediaKind == ResponseMediaKind.HTML || res.data.mediaKind == ResponseMediaKind.TEXT) {
             // Even bare embed pages without <title>/<h1> must still be scanned for scripts & iframes
             val doc = Jsoup.parse(res.data.body, pageUrl)
@@ -154,6 +157,7 @@ class UniversalStreamResolver(
             )
             rawStreams.addAll(deep.streams)
             deep.embedCandidates.forEach { allEmbedCandidates.putIfAbsent(it.url, it) }
+            extensionlessCandidates.addAll(deep.extensionlessCandidates)
         }
 
         val stage2Playable = countPlayable(rawStreams)
@@ -169,6 +173,7 @@ class UniversalStreamResolver(
                 visitedUrls = visitedEmbeds,
                 allEmbedCandidates = allEmbedCandidates,
                 outputStreams = rawStreams,
+                extensionlessCandidates = extensionlessCandidates,
                 config = config,
                 policy = policy,
                 baseHeaders = baseHeaders,
@@ -217,6 +222,7 @@ class UniversalStreamResolver(
                         visitedUrls = visitedEmbeds,
                         allEmbedCandidates = allEmbedCandidates,
                         outputStreams = rawStreams,
+                        extensionlessCandidates = extensionlessCandidates,
                         config = config,
                         policy = policy,
                         baseHeaders = baseHeaders,
@@ -228,7 +234,7 @@ class UniversalStreamResolver(
             trace.add("Stage 4 (Headless WebView Sniffer): sniffed $sniffedCount target(s), total ${countPlayable(rawStreams)} stream(s).")
         }
 
-        // Stage 5: Validate, rank, enforce headers, and append validated EMBED fallback items
+        // Stage 5: Validate, pre-flight probe (reachability + extensionless CDN sniffing + HLS/DASH enrichment), rank, and append EMBED fallbacks
         val validatedPlayable = rawStreams
             .filter { DeepStreamExtractor.isPlayableDirectFormat(it.format) }
             .filter { stream ->
@@ -244,7 +250,24 @@ class UniversalStreamResolver(
                 )
             }
 
-        val rankedPlayable = DeepStreamExtractor.rankStreams(validatedPlayable)
+        val validExtensionless = extensionlessCandidates.filter { candidate ->
+            UrlValidator.validate(candidate, policy) is UrlValidationResult.Valid
+        }
+
+        val (probedPlayable, probeTrace) = if (validatedPlayable.isNotEmpty() || validExtensionless.isNotEmpty()) {
+            streamHealthProber.probeAndEnrichStreams(
+                streams = validatedPlayable,
+                extensionlessCandidates = validExtensionless,
+                sourcePageUrl = pageUrl,
+                userAgent = userAgent,
+                policy = policy
+            )
+        } else {
+            validatedPlayable to emptyList()
+        }
+        trace.addAll(probeTrace)
+
+        val rankedPlayable = DeepStreamExtractor.rankStreams(probedPlayable)
 
         val embedFallbacks = allEmbedCandidates.values
             .sortedByDescending { it.priority }
@@ -291,6 +314,7 @@ class UniversalStreamResolver(
         visitedUrls: MutableSet<String>,
         allEmbedCandidates: MutableMap<String, EmbedCandidate>,
         outputStreams: MutableList<MediaStream>,
+        extensionlessCandidates: MutableSet<String>,
         config: ProviderConfig,
         policy: NetworkSecurityPolicy,
         baseHeaders: Map<String, String>,
@@ -362,6 +386,7 @@ class UniversalStreamResolver(
                             )
                         )
                     }
+                    extensionlessCandidates.addAll(deep.extensionlessCandidates)
                     deep.embedCandidates.forEach { nested ->
                         allEmbedCandidates.putIfAbsent(nested.url, nested)
                         if (depth < MAX_EMBED_DEPTH && nested.url !in visitedUrls) {
@@ -387,6 +412,8 @@ class UniversalStreamResolver(
     ): List<EmbedCandidate> {
         val newlyFoundEmbeds = mutableListOf<EmbedCandidate>()
 
+        val spaSubtitles = spaRes.observedSubtitleTracks
+
         // 1. Sniffed network media requests (highest accuracy, includes real captured headers)
         spaRes.observedMediaRequests.forEachIndexed { idx, req ->
             val format = DeepStreamExtractor.classifyStreamFormat(req.url, req.mimeHint)
@@ -403,6 +430,7 @@ class UniversalStreamResolver(
                             userAgent = userAgent,
                             existingHeaders = req.headers
                         ),
+                        subtitles = spaSubtitles,
                         sourceOrigin = "HEADLESS_SNIFF"
                     )
                 )
@@ -421,6 +449,7 @@ class UniversalStreamResolver(
                         quality = DeepStreamExtractor.inferQualityFromUrl(manifestUrl),
                         format = format,
                         headers = DeepStreamExtractor.buildPlaybackHeaders(targetUrl, userAgent),
+                        subtitles = spaSubtitles,
                         sourceOrigin = "HEADLESS_SNIFF"
                     )
                 )

@@ -351,4 +351,13 @@ class MediaDetailViewModel(
             }
         }
     }
+
+    fun onFailoverStreamSelected(stream: MediaStream) {
+        _uiState.update { state ->
+            state.copy(
+                selectedStream = stream,
+                viewportMode = StreamViewportMode.NATIVE_PLAYER
+            )
+        }
+    }
 }
