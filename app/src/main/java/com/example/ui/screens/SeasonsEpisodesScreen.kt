@@ -41,6 +41,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.ui.components.EndpointFallbackCard
 import com.example.ui.components.StudioEmptyState
 import com.example.ui.components.StudioTagChip
 import com.example.ui.components.StudioTopBar
@@ -52,9 +53,13 @@ import com.vertex.providerengine.models.Episode
 fun SeasonsEpisodesScreen(
     uiState: MediaDetailUiState,
     seriesTitle: String,
+    seasonUrl: String = "",
     onNavigateBack: () -> Unit,
     onSelectSeason: (Int?) -> Unit,
-    onEpisodeClick: (Episode) -> Unit
+    onEpisodeClick: (Episode) -> Unit,
+    onRetry: () -> Unit = {},
+    onOpenLiveBrowser: (url: String, title: String) -> Unit = { _, _ -> },
+    onSearchSeries: (String) -> Unit = {}
 ) {
     val seasons = remember(uiState.episodes) {
         uiState.episodes.mapNotNull { it.seasonNumber }.distinct().sorted()
@@ -120,13 +125,29 @@ fun SeasonsEpisodesScreen(
                             }
                         }
 
-                        uiState.episodesError?.let { err ->
+                        if (uiState.episodesError != null && visibleEpisodes.isNotEmpty()) {
                             item {
-                                StudioWarningBanner(message = err, isError = true)
+                                StudioWarningBanner(message = uiState.episodesError, isError = true)
                             }
                         }
 
-                        if (visibleEpisodes.isEmpty()) {
+                        if (visibleEpisodes.isEmpty() && uiState.episodesError != null) {
+                            item {
+                                EndpointFallbackCard(
+                                    errorMessage = uiState.episodesError,
+                                    targetUrl = seasonUrl.takeIf { it.isNotBlank() },
+                                    title = stringResource(R.string.fallback_episodes_unavailable_title),
+                                    onOpenLiveBrowser = if (seasonUrl.isNotBlank()) {
+                                        { onOpenLiveBrowser(seasonUrl, seriesTitle.ifBlank { seasonUrl }) }
+                                    } else {
+                                        null
+                                    },
+                                    onSearchProvider = { onSearchSeries(seriesTitle) },
+                                    onRetry = onRetry,
+                                    testTagPrefix = "episodes_fallback"
+                                )
+                            }
+                        } else if (visibleEpisodes.isEmpty()) {
                             item {
                                 StudioEmptyState(
                                     icon = Icons.Default.ListAlt,

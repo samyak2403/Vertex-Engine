@@ -143,9 +143,10 @@ class ProviderDiscoveryEngine(
                 System.currentTimeMillis() - s2Start
             )
 
-            // Stage 3: Website Inspection
+            // Stage 3: Website Inspection (with automatic 404 & challenge recovery)
             val s3Start = System.currentTimeMillis()
-            updateStage(DiscoveryStage.WEBSITE_INSPECTION, StageStatus.RUNNING, "Contacting ${normalized.normalizedUrl}...")
+            val primaryInspectUrl = normalized.requestUrl
+            updateStage(DiscoveryStage.WEBSITE_INSPECTION, StageStatus.RUNNING, "Contacting $primaryInspectUrl...")
             coroutineContext.ensureActive()
 
             val effectiveHeaders = linkedMapOf<String, String>().apply {
@@ -154,38 +155,120 @@ class ProviderDiscoveryEngine(
             }
 
             var inspectResult = websiteInspector.inspect(
-                url = normalized.normalizedUrl,
+                url = primaryInspectUrl,
                 policy = basePolicy,
                 customHeaders = effectiveHeaders,
                 useCache = false
             )
 
+            // Auto-heal HTTP 404 / 410 or soft-404 during initial discovery (trailing slash, .html, clean UA, www/apex, root origin)
+            val initialIs404 = inspectResult.error?.httpStatus in setOf(404, 410) ||
+                (inspectResult.error?.code == ErrorCode.HTTP_ERROR && inspectResult.error.message.contains("404")) ||
+                (inspectResult.success && inspectResult.data?.response?.mediaKind == ResponseMediaKind.HTML &&
+                    DynamicWebsiteProvider.isSoft404HtmlBody(inspectResult.data.response.body))
+
+            if (initialIs404) {
+                updateStage(
+                    DiscoveryStage.WEBSITE_INSPECTION,
+                    StageStatus.RUNNING,
+                    "Endpoint returned HTTP 404 — running automatic path & origin recovery..."
+                )
+                val attempted = hashSetOf(primaryInspectUrl.lowercase(Locale.ROOT))
+
+                // 1. Clean alternate UA retry on original URL (handles WAF/CDN fake 404s)
+                val altUaProfile = if (options.userAgentProfile == UserAgentProfile.DESKTOP_CHROME) {
+                    UserAgentProfile.ANDROID_CHROME
+                } else {
+                    UserAgentProfile.DESKTOP_CHROME
+                }
+                val cleanAltHeaders = linkedMapOf<String, String>().apply {
+                    put("User-Agent", altUaProfile.headerValue)
+                    put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                }
+                val altUaInspect = websiteInspector.inspect(
+                    url = primaryInspectUrl,
+                    policy = basePolicy,
+                    customHeaders = cleanAltHeaders,
+                    useCache = false
+                )
+                val altUaValid = altUaInspect.success && altUaInspect.data != null &&
+                    (altUaInspect.data.response.mediaKind != ResponseMediaKind.HTML ||
+                        !DynamicWebsiteProvider.isSoft404HtmlBody(altUaInspect.data.response.body))
+                if (altUaValid) {
+                    inspectResult = altUaInspect
+                    warnings.add("Recovered from HTTP 404 automatically using alternate browser headers.")
+                } else {
+                    // 2. Candidate path, host, and root-origin fallbacks
+                    val discoveryCandidates = buildList {
+                        DynamicWebsiteProvider.toggleTrailingSlashUrl(primaryInspectUrl)?.let { add(it to "trailing-slash normalization") }
+                        DynamicWebsiteProvider.toggleHtmlExtensionUrl(primaryInspectUrl)?.let { add(it to ".html suffix normalization") }
+                        if (primaryInspectUrl.contains("%25")) {
+                            add(primaryInspectUrl.replace("%25", "%") to "URL encoding repair")
+                        }
+                        DynamicWebsiteProvider.toggleWwwHostUrl(primaryInspectUrl)?.let { add(it to "www/apex host normalization") }
+                        if (!primaryInspectUrl.trimEnd('/').equals(normalized.baseOrigin.trimEnd('/'), ignoreCase = true)) {
+                            add(normalized.baseOrigin to "provider root origin fallback")
+                            add("${normalized.baseOrigin}/" to "provider root origin fallback")
+                        }
+                    }
+
+                    for ((candidateUrl, reason) in discoveryCandidates) {
+                        if (!attempted.add(candidateUrl.lowercase(Locale.ROOT))) continue
+                        coroutineContext.ensureActive()
+                        val attempt = websiteInspector.inspect(
+                            url = candidateUrl,
+                            policy = basePolicy,
+                            customHeaders = effectiveHeaders,
+                            useCache = false
+                        )
+                        val attemptValid = attempt.success && attempt.data != null &&
+                            (attempt.data.response.mediaKind != ResponseMediaKind.HTML ||
+                                !DynamicWebsiteProvider.isSoft404HtmlBody(attempt.data.response.body))
+                        if (attemptValid) {
+                            inspectResult = attempt
+                            warnings.add("Recovered automatically from HTTP 404 via $reason ($candidateUrl).")
+                            break
+                        }
+                    }
+                }
+            }
+
+            val stillIs404 = inspectResult.error?.httpStatus in setOf(404, 410) ||
+                (inspectResult.error?.code == ErrorCode.HTTP_ERROR && inspectResult.error.message.contains("404")) ||
+                (inspectResult.success && inspectResult.data?.response?.mediaKind == ResponseMediaKind.HTML &&
+                    DynamicWebsiteProvider.isSoft404HtmlBody(inspectResult.data.response.body))
+
             var recoveredViaStage3WebView = false
             val needsStage3WebViewRecovery = (
                 (!inspectResult.success || inspectResult.data == null) &&
                     (RequestManager.isRecoverableHttpBlock(inspectResult.error?.httpStatus) ||
+                        stillIs404 ||
                         inspectResult.error?.code == ErrorCode.TIMEOUT ||
                         inspectResult.error?.code == ErrorCode.NETWORK_ERROR)
                 ) || (
                 inspectResult.success &&
                     inspectResult.data?.response?.mediaKind == ResponseMediaKind.HTML &&
-                    RequestManager.isLikelyChallengePage(inspectResult.data.response.body)
+                    (RequestManager.isLikelyChallengePage(inspectResult.data.response.body) || stillIs404)
                 )
 
             if (needsStage3WebViewRecovery && options.webViewMode != WebViewMode.DISABLED && spaRenderer != null) {
-                val reason = inspectResult.error?.httpStatus?.let { "HTTP $it" } ?: "JS challenge"
+                val reason = inspectResult.error?.httpStatus?.let { "HTTP $it" }
+                    ?: if (stillIs404) "Soft 404" else "JS challenge"
                 updateStage(
                     DiscoveryStage.WEBSITE_INSPECTION,
                     StageStatus.RUNNING,
                     "Direct HTTP hit $reason — switching to WebView fallback..."
                 )
                 val spaRecovery = spaRenderer.renderPage(
-                    url = normalized.normalizedUrl,
+                    url = primaryInspectUrl,
                     policy = basePolicy,
                     userAgent = options.userAgentProfile.headerValue
                 )
-                if (spaRecovery != null && spaRecovery.renderedHtml.isNotBlank()) {
-                    val resolvedFinalUrl = spaRecovery.finalUrl ?: normalized.normalizedUrl
+                if (spaRecovery != null &&
+                    spaRecovery.renderedHtml.isNotBlank() &&
+                    (!stillIs404 || !DynamicWebsiteProvider.isSoft404HtmlBody(spaRecovery.renderedHtml))
+                ) {
+                    val resolvedFinalUrl = spaRecovery.finalUrl ?: primaryInspectUrl
                     requestManager.syncWebViewCookies(resolvedFinalUrl, spaRecovery.cookieHeader)
                     val syntheticResponse = com.vertex.providerengine.network.HttpFetchResponse(
                         finalUrl = resolvedFinalUrl,

@@ -27,10 +27,23 @@ data class HtmlParseBundle(
     val extractedPosts: List<MediaPost>,
     val extractedStreams: List<MediaStream>,
     val embedCandidates: List<EmbedCandidate> = emptyList(),
-    val looksLikeUnrenderedSpaShell: Boolean
+    val looksLikeUnrenderedSpaShell: Boolean,
+    val effectiveBaseUrl: String = ""
 )
 
 object HtmlParser {
+
+    fun resolveDocumentBaseUrl(document: Document, fallbackBaseUrl: String): String {
+        val rawBaseHref = document.selectFirst("base[href]")?.attr("href")?.trim()
+        if (!rawBaseHref.isNullOrBlank()) {
+            val resolved = DomainNormalizer.resolveRelativeUrl(fallbackBaseUrl, rawBaseHref)
+            if (resolved != null) {
+                document.setBaseUri(resolved)
+                return resolved
+            }
+        }
+        return fallbackBaseUrl
+    }
 
     fun parse(
         html: String,
@@ -39,33 +52,34 @@ object HtmlParser {
         enableDeepDomClustering: Boolean = true
     ): HtmlParseBundle {
         val document = Jsoup.parse(html, baseUrl)
-        val openGraph = OpenGraphParser.parse(document, baseUrl)
-        val jsonLd = JsonLdParser.parse(document, baseUrl)
-        val hydration = HydrationStateExtractor.extract(document, baseUrl, customRules)
+        val effectiveBase = resolveDocumentBaseUrl(document, baseUrl)
+        val openGraph = OpenGraphParser.parse(document, effectiveBase)
+        val jsonLd = JsonLdParser.parse(document, effectiveBase)
+        val hydration = HydrationStateExtractor.extract(document, effectiveBase, customRules)
         val domClusters = UniversalDomExtractor.extract(
             document = document,
-            baseUrl = baseUrl,
+            baseUrl = effectiveBase,
             customRules = customRules,
             enableDeepClustering = enableDeepDomClustering
         )
         val frameworks = detectFrameworks(document, html, hydration)
-        val feeds = discoverAlternateFeeds(document, baseUrl)
-        val (searchEndpoints, openSearchUrls) = discoverSearchEndpoints(document, baseUrl, jsonLd.searchUrlTemplate)
-        val jsonApiHints = discoverPublicJsonHints(document, html, baseUrl)
-        val catalogs = UniversalCategoryExtractor.extractFromDocument(document, html, baseUrl)
+        val feeds = discoverAlternateFeeds(document, effectiveBase)
+        val (searchEndpoints, openSearchUrls) = discoverSearchEndpoints(document, effectiveBase, jsonLd.searchUrlTemplate)
+        val jsonApiHints = discoverPublicJsonHints(document, html, effectiveBase)
+        val catalogs = UniversalCategoryExtractor.extractFromDocument(document, html, effectiveBase)
         val deepResult = DeepStreamExtractor.extractFromHtmlAndScripts(
             document = document,
             rawHtml = html,
-            baseUrl = baseUrl,
+            baseUrl = effectiveBase,
             customRules = customRules
         )
-        val ogExtras = extractOpenGraphVideoOrEmbed(openGraph, baseUrl, deepResult.subtitles)
+        val ogExtras = extractOpenGraphVideoOrEmbed(openGraph, effectiveBase, deepResult.subtitles)
         val htmlStreams = (deepResult.streams + ogExtras.first).distinctBy { it.url }
         val allEmbeds = (deepResult.embedCandidates + ogExtras.second).distinctBy { it.url }
 
         val rawMergedPosts = reconcileAndMergePosts(
             document = document,
-            baseUrl = baseUrl,
+            baseUrl = effectiveBase,
             domPosts = domClusters.posts,
             jsonLdPosts = jsonLd.posts,
             hydrationPosts = hydration.posts,
@@ -73,7 +87,7 @@ object HtmlParser {
         )
         val mergedPosts = UniversalCategoryExtractor.enrichPostsWithSectionHeadings(
             document = document,
-            baseUrl = baseUrl,
+            baseUrl = effectiveBase,
             posts = rawMergedPosts
         ).map { post ->
             if (!post.isCategory && UniversalCategoryExtractor.looksLikeCategoryUrl(post.contentUrl, post.title)) {
@@ -102,7 +116,8 @@ object HtmlParser {
             extractedPosts = mergedPosts,
             extractedStreams = mergedStreams,
             embedCandidates = allEmbeds,
-            looksLikeUnrenderedSpaShell = looksLikeSpaShell
+            looksLikeUnrenderedSpaShell = looksLikeSpaShell,
+            effectiveBaseUrl = effectiveBase
         )
     }
 

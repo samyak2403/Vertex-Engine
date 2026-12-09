@@ -31,14 +31,11 @@ import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.ListAlt
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.PlayArrow
-import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -54,12 +51,11 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import com.example.R
+import com.example.ui.components.EndpointFallbackCard
 import com.example.ui.components.MediaPosterCard
-import com.example.ui.components.StudioEmptyState
 import com.example.ui.components.StudioSectionHeader
 import com.example.ui.components.StudioTagChip
 import com.example.ui.components.StudioTopBar
-import com.example.ui.components.StudioWarningBanner
 import com.example.ui.components.VertexLinkListCard
 import com.example.ui.theme.MonoFontFamily
 import com.example.viewmodel.MediaDetailUiState
@@ -194,84 +190,29 @@ fun MediaDetailsScreen(
                 }
 
                 uiState.metadataError != null && meta == null -> {
-                    Column(
+                    Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .widthIn(max = 760.dp)
-                            .padding(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                            .padding(16.dp)
                     ) {
-                        StudioWarningBanner(message = uiState.metadataError, isError = true)
-                        StudioEmptyState(
-                            icon = Icons.Default.Movie,
+                        EndpointFallbackCard(
+                            errorMessage = uiState.metadataError,
+                            targetUrl = contentUrl,
                             title = stringResource(R.string.details_metadata_unavailable_title),
-                            body = stringResource(R.string.details_metadata_unavailable_body)
+                            body = stringResource(R.string.details_metadata_unavailable_body),
+                            onOpenLiveBrowser = {
+                                onOpenStreams(
+                                    contentUrl,
+                                    fallbackTitle.ifBlank { contentUrl }
+                                )
+                            },
+                            onSearchProvider = {
+                                onSearchTitle(fallbackTitle)
+                            },
+                            onRetry = onRetry,
+                            testTagPrefix = "details_fallback"
                         )
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            Button(
-                                onClick = onRetry,
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("details_retry_button")
-                            ) {
-                                Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text(stringResource(R.string.details_retry_action))
-                            }
-                            FilledTonalButton(
-                                onClick = {
-                                    onOpenStreams(
-                                        contentUrl,
-                                        fallbackTitle.ifBlank { contentUrl }
-                                    )
-                                },
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .testTag("details_open_sniffer_fallback_button")
-                            ) {
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text(stringResource(R.string.details_open_live_browser))
-                            }
-                        }
-                        if (fallbackTitle.isNotBlank()) {
-                            OutlinedButton(
-                                onClick = { onSearchTitle(fallbackTitle) },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("details_search_fallback_button")
-                            ) {
-                                Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(Modifier.size(6.dp))
-                                Text(stringResource(R.string.details_search_provider))
-                            }
-                        }
-                        Surface(
-                            shape = MaterialTheme.shapes.medium,
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(12.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = stringResource(R.string.details_source_url_label),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                                Text(
-                                    text = contentUrl,
-                                    style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFontFamily),
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                        }
                     }
                 }
 

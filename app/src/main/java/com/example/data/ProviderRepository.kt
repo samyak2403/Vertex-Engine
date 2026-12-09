@@ -220,10 +220,14 @@ class ProviderRepository(
         return provider.getEpisodes(seasonUrl)
     }
 
-    suspend fun getStreams(providerId: String, contentUrl: String): ProviderResult<List<MediaStream>> {
+    suspend fun getStreams(
+        providerId: String,
+        contentUrl: String,
+        fallbackTitle: String? = null
+    ): ProviderResult<List<MediaStream>> {
         val provider = getOrRegisterProvider(providerId)
             ?: return ProviderResult.failure(ErrorCode.UNSUPPORTED_PROVIDER, "Provider '$providerId' not found.", contentUrl)
-        return provider.getStreams(contentUrl)
+        return provider.getStreams(contentUrl, fallbackTitle)
     }
 
     suspend fun clearCache() {

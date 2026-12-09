@@ -77,4 +77,12 @@
     <string name="details_open_live_browser">Open Live Browser</string>
     <string name="details_search_provider">Search Provider</string>
     <string name="details_source_url_label">SOURCE URL</string>
+    <string name="fallback_endpoint_unavailable_title">Page Not Available</string>
+    <string name="fallback_endpoint_unavailable_body">Automatic path, search, and browser recovery could not locate this page. Open it in the Live Browser or search the provider to find the relocated title.</string>
+    <string name="fallback_catalog_unavailable_title">Category Unavailable</string>
+    <string name="fallback_episodes_unavailable_title">Episodes Page Unavailable</string>
+    <string name="fallback_streams_unavailable_title">Stream Page Unavailable</string>
+    <string name="fallback_open_live_browser">Open in Live Browser</string>
+    <string name="fallback_search_provider">Search Provider</string>
+    <string name="fallback_retry">Retry</string>
 </resources>

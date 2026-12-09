@@ -60,6 +60,9 @@ class MediaDetailViewModel(
     private var lastMetadataProviderId: String = ""
     private var lastMetadataUrl: String = ""
     private var lastMetadataFallbackTitle: String = ""
+    private var lastEpisodesProviderId: String = ""
+    private var lastEpisodesUrl: String = ""
+    private var lastStreamsFallbackTitle: String = ""
 
     fun loadMetadata(providerId: String, contentUrl: String, fallbackTitle: String = "") {
         lastMetadataProviderId = providerId
@@ -151,6 +154,8 @@ class MediaDetailViewModel(
     }
 
     fun loadEpisodes(providerId: String, seasonUrl: String) {
+        lastEpisodesProviderId = providerId
+        lastEpisodesUrl = seasonUrl
         viewModelScope.launch {
             _uiState.update {
                 it.copy(
@@ -183,11 +188,18 @@ class MediaDetailViewModel(
         }
     }
 
+    fun retryEpisodes() {
+        if (lastEpisodesProviderId.isNotBlank() && lastEpisodesUrl.isNotBlank()) {
+            loadEpisodes(lastEpisodesProviderId, lastEpisodesUrl)
+        }
+    }
+
     fun selectSeasonFilter(seasonNumber: Int?) {
         _uiState.update { it.copy(selectedSeasonNumber = seasonNumber) }
     }
 
-    fun loadStreams(providerId: String, contentUrl: String) {
+    fun loadStreams(providerId: String, contentUrl: String, fallbackTitle: String = "") {
+        lastStreamsFallbackTitle = fallbackTitle
         viewModelScope.launch {
             val config = repository.getProviderConfig(providerId)
             val allowHttp = config?.allowHttp ?: contentUrl.startsWith("http://", ignoreCase = true)
@@ -212,7 +224,11 @@ class MediaDetailViewModel(
                 )
             }
 
-            val result = repository.getStreams(providerId, contentUrl)
+            val result = repository.getStreams(
+                providerId = providerId,
+                contentUrl = contentUrl,
+                fallbackTitle = fallbackTitle.takeIf { it.isNotBlank() }
+            )
             if (result.success && result.data != null) {
                 val list = result.data!!
                 val playable = list.filter { DeepStreamExtractor.isPlayableDirectFormat(it.format) }
@@ -257,7 +273,7 @@ class MediaDetailViewModel(
     fun retryDeepStreamScan() {
         val state = _uiState.value
         if (state.currentProviderId.isNotBlank() && state.currentContentUrl.isNotBlank()) {
-            loadStreams(state.currentProviderId, state.currentContentUrl)
+            loadStreams(state.currentProviderId, state.currentContentUrl, lastStreamsFallbackTitle)
         }
     }
 

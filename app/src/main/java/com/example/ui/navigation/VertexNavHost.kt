@@ -420,6 +420,7 @@ fun VertexEngineApp(
                     SeasonsEpisodesScreen(
                         uiState = detailState,
                         seriesTitle = route.seriesTitle,
+                        seasonUrl = route.seasonUrl,
                         onNavigateBack = { navController.popBackStack() },
                         onSelectSeason = detailViewModel::selectSeasonFilter,
                         onEpisodeClick = { ep ->
@@ -430,6 +431,23 @@ fun VertexEngineApp(
                                     mediaTitle = ep.title
                                 )
                             )
+                        },
+                        onRetry = detailViewModel::retryEpisodes,
+                        onOpenLiveBrowser = { url, title ->
+                            navController.navigate(
+                                StreamInfoRoute(
+                                    providerId = route.providerId,
+                                    contentUrl = url,
+                                    mediaTitle = title
+                                )
+                            )
+                        },
+                        onSearchSeries = { query ->
+                            if (query.isNotBlank()) {
+                                browserViewModel.onSearchQueryChange(query)
+                                browserViewModel.executeSearch(route.providerId, page = 1, append = false)
+                            }
+                            navController.navigate(SearchRoute(route.providerId))
                         }
                     )
                 }
@@ -438,8 +456,12 @@ fun VertexEngineApp(
                 composable<StreamInfoRoute> { entry ->
                     val route = entry.toRoute<StreamInfoRoute>()
                     val detailState by detailViewModel.uiState.collectAsStateWithLifecycle()
-                    LaunchedEffect(route.providerId, route.contentUrl) {
-                        detailViewModel.loadStreams(route.providerId, route.contentUrl)
+                    LaunchedEffect(route.providerId, route.contentUrl, route.mediaTitle) {
+                        detailViewModel.loadStreams(
+                            providerId = route.providerId,
+                            contentUrl = route.contentUrl,
+                            fallbackTitle = route.mediaTitle
+                        )
                     }
                     StreamInfoScreen(
                         uiState = detailState,
@@ -452,7 +474,14 @@ fun VertexEngineApp(
                         onLiveStreamCaptured = detailViewModel::onLiveStreamCaptured,
                         onPlayCapturedInMedia3 = detailViewModel::playCapturedInMedia3,
                         onRetryDeepScan = detailViewModel::retryDeepStreamScan,
-                        onSyncCookies = detailViewModel::syncLiveBrowserCookies
+                        onSyncCookies = detailViewModel::syncLiveBrowserCookies,
+                        onSearchTitle = { query ->
+                            if (query.isNotBlank()) {
+                                browserViewModel.onSearchQueryChange(query)
+                                browserViewModel.executeSearch(route.providerId, page = 1, append = false)
+                            }
+                            navController.navigate(SearchRoute(route.providerId))
+                        }
                     )
                 }
 

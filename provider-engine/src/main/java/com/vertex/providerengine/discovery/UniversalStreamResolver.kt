@@ -115,6 +115,19 @@ class UniversalStreamResolver(
             )
         }
 
+        if (res.data.mediaKind == ResponseMediaKind.HTML &&
+            countPlayable(rawStreams) == 0 &&
+            com.vertex.providerengine.provider.DynamicWebsiteProvider.isSoft404HtmlBody(res.data.body)
+        ) {
+            return ProviderResult.failure(
+                code = com.vertex.providerengine.models.ErrorCode.HTTP_ERROR,
+                message = "Endpoint not found (HTTP 404).",
+                source = res.data.finalUrl,
+                httpStatus = 404,
+                url = res.data.finalUrl
+            )
+        }
+
         val pageUrl = res.data.finalUrl
 
         val extracted = metadataExtractor.extractFromResponse(res.data, config.customRules)

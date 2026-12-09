@@ -25,7 +25,8 @@ class HtmlDiscovery {
             customRules = customRules,
             enableDeepDomClustering = enableDeepDomClustering
         )
-        val defaultPagination = PaginationParser.parseHtmlPagination(bundle.document, baseUrl)
+        val effectiveBase = bundle.effectiveBaseUrl.ifBlank { baseUrl }
+        val defaultPagination = PaginationParser.parseHtmlPagination(bundle.document, effectiveBase)
         val pagination = if (!bundle.domClusters.customNextPageUrl.isNullOrBlank()) {
             PaginationInfo(
                 supported = true,

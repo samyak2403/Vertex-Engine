@@ -74,6 +74,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import com.example.R
+import com.example.ui.components.EndpointFallbackCard
 import com.example.ui.components.LiveWebViewStreamSniffer
 import com.example.ui.components.StudioEmptyState
 import com.example.ui.components.StudioSectionHeader
@@ -104,7 +105,8 @@ fun StreamInfoScreen(
     onLiveStreamCaptured: (MediaStream) -> Unit,
     onPlayCapturedInMedia3: (MediaStream) -> Unit,
     onRetryDeepScan: () -> Unit,
-    onSyncCookies: (String, String?) -> Unit = { _, _ -> }
+    onSyncCookies: (String, String?) -> Unit = { _, _ -> },
+    onSearchTitle: (String) -> Unit = {}
 ) {
     val selected = uiState.selectedStream
     val embedOptions = remember(uiState.streams) {
@@ -229,14 +231,34 @@ fun StreamInfoScreen(
                             }
                         }
 
-                        uiState.streamsError?.let { err ->
+                        val showStreamFallbackCard = uiState.streamsError != null &&
+                            playableStreams.isEmpty() &&
+                            uiState.viewportMode != StreamViewportMode.LIVE_SNIFFER
+
+                        if (uiState.streamsError != null && !showStreamFallbackCard) {
                             item {
-                                StudioWarningBanner(message = err, isError = true)
+                                StudioWarningBanner(message = uiState.streamsError, isError = true)
                             }
                         }
 
-                        // Action Recovery Bar when no direct playable stream is resolved yet
-                        if (playableStreams.isEmpty()) {
+                        // Action Recovery Bar or Unified Fallback Card when no direct playable stream is resolved yet
+                        if (showStreamFallbackCard) {
+                            item {
+                                EndpointFallbackCard(
+                                    errorMessage = uiState.streamsError!!,
+                                    targetUrl = uiState.currentContentUrl.takeIf { it.isNotBlank() },
+                                    title = stringResource(R.string.fallback_streams_unavailable_title),
+                                    onOpenLiveBrowser = if (uiState.currentContentUrl.isNotBlank()) {
+                                        { onSetViewportMode(StreamViewportMode.LIVE_SNIFFER) }
+                                    } else {
+                                        null
+                                    },
+                                    onSearchProvider = { onSearchTitle(mediaTitle) },
+                                    onRetry = onRetryDeepScan,
+                                    testTagPrefix = "streams_fallback"
+                                )
+                            }
+                        } else if (playableStreams.isEmpty()) {
                             item {
                                 if (uiState.viewportMode != StreamViewportMode.LIVE_SNIFFER) {
                                     StudioEmptyState(

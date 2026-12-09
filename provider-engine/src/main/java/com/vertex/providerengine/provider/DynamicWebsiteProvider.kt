@@ -263,8 +263,14 @@ class DynamicWebsiteProvider(
 
         // Fetch fresh categories live when forced or when saved discovery has no real category entries yet
         if (forceRefresh || savedNonHome.isEmpty()) {
-            val liveRes = fetchWithWebViewFallback(url = config.baseUrl, useCache = !forceRefresh)
+            val (liveRes, recoveryWarnings) = fetchWith404Recovery(
+                contentUrl = config.baseUrl,
+                fallbackTitle = null,
+                mode = RecoveryMode.CATEGORY,
+                useCache = !forceRefresh
+            )
             warnings.addAll(liveRes.warnings)
+            warnings.addAll(recoveryWarnings)
             val fetch = liveRes.data
             if (liveRes.success && fetch != null) {
                 when (fetch.mediaKind) {
@@ -398,10 +404,35 @@ class DynamicWebsiteProvider(
             targetBase
         }
 
-        val response = fetchWithWebViewFallback(url = targetUrl, useCache = !forceRefresh)
-        val warnings = response.warnings.toMutableList()
+        val (response, recoveryWarnings) = fetchWith404Recovery(
+            contentUrl = targetUrl,
+            fallbackTitle = if (page == 1) catalogTitleForFilter(targetBase) else null,
+            mode = if (page > 1) RecoveryMode.PAGINATION else RecoveryMode.CATEGORY,
+            useCache = !forceRefresh,
+            paginationBaseUrl = targetBase,
+            paginationPage = page,
+            paginationInfo = paginationInfo
+        )
+        val warnings = (response.warnings + recoveryWarnings).distinct().toMutableList()
 
         if (!response.success || response.data == null) {
+            // Graceful end-of-pagination: when page 2+ confirms 404 across all pagination patterns, end list cleanly
+            val isNotFound = response.error?.httpStatus in setOf(404, 410) ||
+                (response.error?.code == ErrorCode.HTTP_ERROR && response.error.message.contains("404"))
+            if (page > 1 && isNotFound) {
+                return ProviderResult.ok(
+                    data = PaginatedPosts(
+                        items = emptyList(),
+                        currentPage = page,
+                        nextPageUrl = null,
+                        hasNextPage = false,
+                        totalDiscovered = 0
+                    ),
+                    source = targetUrl,
+                    warnings = (warnings + "Reached the last available page.").distinct()
+                )
+            }
+
             if (page == 1 &&
                 targetBase.trimEnd('/').equals(config.baseUrl.trimEnd('/'), ignoreCase = true) &&
                 !config.lastReport?.initialPosts.isNullOrEmpty()
@@ -680,12 +711,37 @@ class DynamicWebsiteProvider(
         )
     }
 
+    private enum class RecoveryMode {
+        CONTENT,
+        CATEGORY,
+        PAGINATION,
+        EPISODES
+    }
+
+    private fun catalogTitleForFilter(filterUrl: String): String? {
+        val norm = filterUrl.trimEnd('/').lowercase(Locale.ROOT)
+        return config.lastReport?.catalogs.orEmpty()
+            .firstOrNull {
+                !it.isHome && (
+                    it.filter.substringBefore("#").trimEnd('/').lowercase(Locale.ROOT) == norm ||
+                        it.sourceUrl?.trimEnd('/')?.lowercase(Locale.ROOT) == norm
+                    )
+            }
+            ?.title
+            ?.takeIf { it.length >= 2 }
+    }
+
     private suspend fun fetchWith404Recovery(
         contentUrl: String,
-        fallbackTitle: String?
+        fallbackTitle: String?,
+        mode: RecoveryMode = RecoveryMode.CONTENT,
+        useCache: Boolean = true,
+        paginationBaseUrl: String? = null,
+        paginationPage: Int = 1,
+        paginationInfo: PaginationInfo = PaginationInfo()
     ): Pair<ProviderResult<com.vertex.providerengine.network.HttpFetchResponse>, List<String>> {
         val resolvedOriginal = rewriteForActiveOrigin(contentUrl)
-        val initial = fetchWithWebViewFallback(url = resolvedOriginal, useCache = true)
+        val initial = fetchWithWebViewFallback(url = resolvedOriginal, useCache = useCache)
         if (initial.success && initial.data != null && !isSoft404Response(initial.data)) {
             return initial to emptyList()
         }
@@ -700,11 +756,12 @@ class DynamicWebsiteProvider(
 
         val attempted = hashSetOf(resolvedOriginal.lowercase(Locale.ROOT))
         val warnings = mutableListOf<String>()
+        val policy = buildSecurityPolicy(requireSameOrigin = false)
 
         suspend fun tryCandidate(candidateUrl: String, reason: String): ProviderResult<com.vertex.providerengine.network.HttpFetchResponse>? {
             val normalizedCandidate = rewriteForActiveOrigin(candidateUrl)
             if (!attempted.add(normalizedCandidate.lowercase(Locale.ROOT))) return null
-            val attempt = fetchWithWebViewFallback(url = normalizedCandidate, useCache = true)
+            val attempt = fetchWithWebViewFallback(url = normalizedCandidate, useCache = useCache)
             if (attempt.success && attempt.data != null && !isSoft404Response(attempt.data)) {
                 warnings.add(reason)
                 return attempt
@@ -712,61 +769,173 @@ class DynamicWebsiteProvider(
             return null
         }
 
-        // Stage A: Trailing-slash toggle and un-double-encoding fix
-        val stageACandidates = buildList {
-            toggleTrailingSlash(resolvedOriginal)?.let(::add)
-            if (resolvedOriginal.contains("%25")) {
-                add(resolvedOriginal.replace("%25", "%"))
+        // Stage A0: Clean-header & alternate User-Agent retry on the exact URL (recovers WAF/CDN fake 404s)
+        run {
+            val altProfile = if (config.userAgentProfile == com.vertex.providerengine.models.UserAgentProfile.DESKTOP_CHROME) {
+                com.vertex.providerengine.models.UserAgentProfile.ANDROID_CHROME
+            } else {
+                com.vertex.providerengine.models.UserAgentProfile.DESKTOP_CHROME
+            }
+            val cleanHeaders = linkedMapOf<String, String>().apply {
+                put("User-Agent", altProfile.headerValue)
+                put("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                // Omit Referer to avoid strict CDN/WAF fake-404 hotlink/referer filters
+            }
+            val cleanAttempt = requestManager.get(
+                url = resolvedOriginal,
+                policy = policy,
+                customHeaders = cleanHeaders,
+                useCache = false
+            )
+            if (cleanAttempt.success && cleanAttempt.data != null && !isSoft404Response(cleanAttempt.data)) {
+                recordRedirectedOriginIfApplicable(resolvedOriginal, cleanAttempt.data.finalUrl)
+                warnings.add("Recovered from HTTP 404 using clean browser headers and alternate User-Agent.")
+                return cleanAttempt to warnings
             }
         }
-        for (candidate in stageACandidates) {
-            tryCandidate(candidate, "Recovered URL via path normalization.")?.let { return it to warnings }
+
+        // Stage A: Fast path & host normalization (trailing-slash, .html/.htm, %25, lowercase path, www/apex)
+        val stageACandidates = buildList {
+            toggleTrailingSlashUrl(resolvedOriginal)?.let { add(it to "Recovered URL via trailing-slash normalization.") }
+            toggleHtmlExtensionUrl(resolvedOriginal)?.let { add(it to "Recovered URL via .html extension normalization.") }
+            if (resolvedOriginal.contains("%25")) {
+                add(resolvedOriginal.replace("%25", "%") to "Recovered URL by repairing double-encoded characters.")
+            }
+            lowercasePathUrl(resolvedOriginal)?.let { add(it to "Recovered URL via lowercase path normalization.") }
+            toggleWwwHostUrl(resolvedOriginal)?.let { add(it to "Recovered URL via www/apex host normalization.") }
+        }
+        for ((candidate, reason) in stageACandidates) {
+            tryCandidate(candidate, reason)?.let { return it to warnings }
         }
 
-        // Stage B: Cached post match + observed site route prefixes + common media prefixes for bare slugs
+        // Stage B (PAGINATION): Probe alternate pagination URL schemes (?page=N, ?p=N, ?paged=N, /page/N, /N/)
+        if (mode == RecoveryMode.PAGINATION && paginationPage > 1 && !paginationBaseUrl.isNullOrBlank()) {
+            val pageCandidates = PaginationParser
+                .buildFallbackPageUrls(paginationBaseUrl, paginationPage, paginationInfo)
+                .take(MAX_404_PAGINATION_PROBES)
+            for (candidate in pageCandidates) {
+                tryCandidate(
+                    candidate,
+                    "Recovered page $paginationPage via alternate pagination URL pattern."
+                )?.let { return it to warnings }
+            }
+            // Pagination past the last page should NOT search for random posts — return so caller ends pagination cleanly
+            return initial to warnings
+        }
+
         val slug = extractUrlSlugSegment(resolvedOriginal)
         val queryTitle = fallbackTitle?.trim()?.takeIf { it.length >= 2 }
             ?: humanizeSlug(slug)
-
-        // B1: Check if any cached initial post has the same title with a different working URL
         val normQueryTitle = normalizeComparisonTitle(queryTitle)
-        if (normQueryTitle.length >= 2) {
-            val cachedMatch = config.lastReport?.initialPosts.orEmpty()
-                .firstOrNull { post ->
-                    normalizeComparisonTitle(post.title) == normQueryTitle &&
-                        !post.contentUrl.trimEnd('/').equals(resolvedOriginal.trimEnd('/'), ignoreCase = true)
+        val origin = extractOriginOrNull(resolvedOriginal) ?: extractOriginOrNull(currentBaseUrl())
+        val pathSegments = extractPathSegments(resolvedOriginal)
+
+        // Stage B (CATEGORY): Check discovered catalog index + observed/common category route prefixes
+        if (mode == RecoveryMode.CATEGORY) {
+            if (normQueryTitle.length >= 2) {
+                val cachedCatalog = config.lastReport?.catalogs.orEmpty()
+                    .firstOrNull { cat ->
+                        !cat.isHome &&
+                            (normalizeComparisonTitle(cat.title) == normQueryTitle ||
+                                extractUrlSlugSegment(cat.sourceUrl ?: cat.filter).equals(slug, ignoreCase = true)) &&
+                            !(cat.sourceUrl ?: cat.filter).substringBefore("#").trimEnd('/')
+                                .equals(resolvedOriginal.trimEnd('/'), ignoreCase = true)
+                    }
+                val catUrl = cachedCatalog?.sourceUrl ?: cachedCatalog?.filter?.substringBefore("#")
+                if (!catUrl.isNullOrBlank()) {
+                    tryCandidate(catUrl, "Recovered category URL from discovered catalog index.")
+                        ?.let { return it to warnings }
                 }
-            if (cachedMatch != null) {
-                tryCandidate(cachedMatch.contentUrl, "Recovered URL from provider catalog index.")
-                    ?.let { return it to warnings }
+            }
+
+            if (origin != null && slug.length >= 2 && pathSegments.size <= 2) {
+                val observedCatPrefixes = config.lastReport?.catalogs.orEmpty()
+                    .mapNotNull { cat ->
+                        val segs = extractPathSegments(cat.sourceUrl ?: cat.filter)
+                        if (segs.size >= 2) "/${segs.first().lowercase(Locale.ROOT)}" else null
+                    }
+                    .distinct()
+                val commonCatPrefixes = listOf(
+                    "/cat", "/category", "/categories", "/genre", "/genres",
+                    "/tag", "/channel", "/collection", "/movies", "/series"
+                )
+                val catPrefixCandidates = (observedCatPrefixes + commonCatPrefixes)
+                    .distinct()
+                    .filterNot { prefix ->
+                        pathSegments.size == 2 && "/${pathSegments.first().lowercase(Locale.ROOT)}" == prefix
+                    }
+                    .take(MAX_404_PREFIX_PROBES)
+
+                for (prefix in catPrefixCandidates) {
+                    val candidateUrl = "$origin$prefix/$slug"
+                    tryCandidate(candidateUrl, "Recovered category route prefix ($prefix/) automatically after HTTP 404.")
+                        ?.let { return it to warnings }
+                }
             }
         }
 
-        // B2: Probe site-observed route prefixes first, then common media route prefixes
-        val origin = extractOriginOrNull(resolvedOriginal) ?: extractOriginOrNull(currentBaseUrl())
-        val pathSegments = extractPathSegments(resolvedOriginal)
-        if (origin != null && slug.length >= 2 && pathSegments.size <= 2) {
-            val observedPrefixes = config.lastReport?.initialPosts.orEmpty()
-                .mapNotNull { post ->
-                    val segs = extractPathSegments(post.contentUrl)
-                    if (segs.size >= 2) "/${segs.first().lowercase(Locale.ROOT)}" else null
+        // Stage B (CONTENT / EPISODES): Cached post index + observed & common media route prefixes
+        if (mode == RecoveryMode.CONTENT || mode == RecoveryMode.EPISODES) {
+            // B1: Check if any cached initial post has the same title or slug with a different working URL
+            if (normQueryTitle.length >= 2 || slug.length >= 3) {
+                val cachedMatch = config.lastReport?.initialPosts.orEmpty()
+                    .firstOrNull { post ->
+                        val sameTitle = normQueryTitle.length >= 2 && normalizeComparisonTitle(post.title) == normQueryTitle
+                        val sameSlug = slug.length >= 3 && extractUrlSlugSegment(post.contentUrl).equals(slug, ignoreCase = true)
+                        (sameTitle || sameSlug) &&
+                            !post.contentUrl.trimEnd('/').equals(resolvedOriginal.trimEnd('/'), ignoreCase = true)
+                    }
+                if (cachedMatch != null) {
+                    tryCandidate(cachedMatch.contentUrl, "Recovered URL from provider catalog index.")
+                        ?.let { return it to warnings }
                 }
-                .distinct()
-            val commonPrefixes = listOf(
-                "/movie", "/movies", "/watch", "/video", "/videos",
-                "/film", "/series", "/show", "/tv", "/title"
-            )
-            val prefixCandidates = (observedPrefixes + commonPrefixes)
-                .distinct()
-                .filterNot { prefix ->
-                    pathSegments.size == 2 && "/${pathSegments.first().lowercase(Locale.ROOT)}" == prefix
-                }
-                .take(MAX_404_PREFIX_PROBES)
+            }
 
-            for (prefix in prefixCandidates) {
-                val candidateUrl = "$origin$prefix/$slug"
-                tryCandidate(candidateUrl, "Recovered route prefix ($prefix/) automatically after HTTP 404.")
-                    ?.let { return it to warnings }
+            // B2: Probe site-observed route prefixes first, then common media/episode route prefixes
+            if (origin != null && slug.length >= 2 && pathSegments.size <= 2) {
+                val observedPosts = config.lastReport?.initialPosts.orEmpty()
+                val observedUsesHtml = observedPosts.any {
+                    it.contentUrl.substringBefore('?').endsWith(".html", ignoreCase = true)
+                }
+                val observedPrefixes = observedPosts
+                    .mapNotNull { post ->
+                        val segs = extractPathSegments(post.contentUrl)
+                        if (segs.size >= 2) "/${segs.first().lowercase(Locale.ROOT)}" else null
+                    }
+                    .distinct()
+                val commonPrefixes = if (mode == RecoveryMode.EPISODES) {
+                    listOf(
+                        "/series", "/show", "/tv", "/season", "/episodes",
+                        "/episode", "/watch", "/anime", "/movie", "/title"
+                    )
+                } else {
+                    listOf(
+                        "/movie", "/movies", "/watch", "/video", "/videos",
+                        "/film", "/series", "/show", "/tv", "/title"
+                    )
+                }
+                val prefixCandidates = (observedPrefixes + commonPrefixes)
+                    .distinct()
+                    .filterNot { prefix ->
+                        pathSegments.size == 2 && "/${pathSegments.first().lowercase(Locale.ROOT)}" == prefix
+                    }
+                    .take(MAX_404_PREFIX_PROBES)
+
+                val suffix = if (resolvedOriginal.substringBefore('?').endsWith(".html", ignoreCase = true) || observedUsesHtml) {
+                    ".html"
+                } else {
+                    ""
+                }
+
+                for (prefix in prefixCandidates) {
+                    val candidateUrl = "$origin$prefix/$slug$suffix"
+                    tryCandidate(candidateUrl, "Recovered route prefix ($prefix/) automatically after HTTP 404.")
+                        ?.let { return it to warnings }
+                    if (suffix.isNotEmpty()) {
+                        tryCandidate("$origin$prefix/$slug", "Recovered route prefix ($prefix/) automatically after HTTP 404.")
+                            ?.let { return it to warnings }
+                    }
+                }
             }
         }
 
@@ -774,8 +943,12 @@ class DynamicWebsiteProvider(
         if (queryTitle.length >= 2) {
             val searchRes = search(queryTitle, page = 1)
             val searchItems = searchRes.data?.items.orEmpty()
-            val rankedMatches = searchItems
-                .filter { !it.isCategoryCard }
+            val filteredItems = if (mode == RecoveryMode.CATEGORY) {
+                searchItems
+            } else {
+                searchItems.filter { !it.isCategoryCard }
+            }
+            val rankedMatches = filteredItems
                 .map { it to titleMatchScore(queryTitle, it.title) }
                 .filter { (_, score) -> score >= 0.55 }
                 .sortedByDescending { (_, score) -> score }
@@ -791,20 +964,37 @@ class DynamicWebsiteProvider(
         if (config.webViewMode != WebViewMode.DISABLED && spaRenderer != null) {
             val spaRes = spaRenderer.renderPage(
                 url = resolvedOriginal,
-                policy = buildSecurityPolicy(requireSameOrigin = false),
+                policy = policy,
                 userAgent = config.userAgentProfile.headerValue
             )
             if (spaRes != null &&
-                spaRes.renderedHtml.isNotBlank() &&
-                !isSoft404HtmlBody(spaRes.renderedHtml)
+                (spaRes.renderedHtml.isNotBlank() ||
+                    spaRes.observedMediaRequests.isNotEmpty() ||
+                    spaRes.observedManifestUrls.isNotEmpty()) &&
+                (spaRes.renderedHtml.isBlank() || !isSoft404HtmlBody(spaRes.renderedHtml))
             ) {
                 val finalUrl = spaRes.finalUrl ?: resolvedOriginal
-                val probeMeta = metadataExtractor.extractFromHtml(
-                    spaRes.renderedHtml,
-                    finalUrl,
-                    config.customRules
-                )
-                if (probeMeta != null) {
+                val hasValidRenderedContent = when (mode) {
+                    RecoveryMode.CATEGORY -> {
+                        val extracted = extractPostsFromResponse(
+                            body = spaRes.renderedHtml,
+                            url = finalUrl,
+                            kind = ResponseMediaKind.HTML,
+                            customRules = config.customRules
+                        )
+                        extracted.items.isNotEmpty() || extracted.subCategories.isNotEmpty()
+                    }
+                    else -> {
+                        spaRes.observedMediaRequests.isNotEmpty() ||
+                            spaRes.observedManifestUrls.isNotEmpty() ||
+                            metadataExtractor.extractFromHtml(
+                                spaRes.renderedHtml,
+                                finalUrl,
+                                config.customRules
+                            ) != null
+                    }
+                }
+                if (hasValidRenderedContent) {
                     recordRedirectedOriginIfApplicable(resolvedOriginal, finalUrl)
                     requestManager.syncWebViewCookies(finalUrl, spaRes.cookieHeader)
                     warnings.add("Recovered SPA route via Chromium WebView fallback after HTTP 404.")
@@ -825,15 +1015,6 @@ class DynamicWebsiteProvider(
         }
 
         return initial to warnings
-    }
-
-    private fun toggleTrailingSlash(url: String): String? {
-        val basePart = url.substringBefore('?').substringBefore('#')
-        val suffix = url.substring(basePart.length)
-        val origin = extractOriginOrNull(basePart) ?: return null
-        if (basePart.length <= origin.length + 1) return null
-        val toggled = if (basePart.endsWith("/")) basePart.trimEnd('/') else "$basePart/"
-        return toggled + suffix
     }
 
     private fun extractPathSegments(url: String): List<String> {
@@ -892,37 +1073,20 @@ class DynamicWebsiteProvider(
         return isSoft404HtmlBody(response.body)
     }
 
-    private fun isSoft404HtmlBody(html: String): Boolean {
-        if (html.isBlank()) return true
-        val headLower = html.take(6000).lowercase(Locale.ROOT)
-        val titleMatch = Regex("<title[^>]*>([^<]{1,140})</title>", RegexOption.IGNORE_CASE).find(headLower)
-        val titleText = titleMatch?.groupValues?.get(1)?.trim().orEmpty()
-        if (titleText.contains("404") ||
-            titleText.contains("page not found") ||
-            titleText.contains("not found") ||
-            titleText.contains("doesn't exist") ||
-            titleText.contains("does not exist")
-        ) {
-            // Confirm across the full document (up to 120 KB) that there is no real movie/video metadata
-            val bodySampleLower = html.take(120_000).lowercase(Locale.ROOT)
-            val hasMediaSignal = bodySampleLower.contains("application/ld+json") ||
-                bodySampleLower.contains("og:video") ||
-                bodySampleLower.contains("<video") ||
-                bodySampleLower.contains(".m3u8") ||
-                bodySampleLower.contains("<iframe")
-            return !hasMediaSignal
-        }
-        return false
-    }
-
     override suspend fun getEpisodes(seasonUrl: String): ProviderResult<List<Episode>> {
-        val res = fetchWithWebViewFallback(url = seasonUrl, useCache = true)
+        val (res, recoveryWarnings) = fetchWith404Recovery(
+            contentUrl = seasonUrl,
+            fallbackTitle = null,
+            mode = RecoveryMode.EPISODES,
+            useCache = true
+        )
         if (!res.success || res.data == null) {
             return ProviderResult(
                 success = false,
                 data = null,
                 error = res.error,
-                source = seasonUrl
+                source = seasonUrl,
+                warnings = (res.warnings + recoveryWarnings).distinct()
             )
         }
 
@@ -957,39 +1121,56 @@ class DynamicWebsiteProvider(
             }
         }
 
+        val combinedWarnings = buildList {
+            addAll(res.warnings)
+            addAll(recoveryWarnings)
+            if (episodes.isEmpty()) {
+                add("No public episodic list was detected on this page.")
+            }
+        }.distinct()
+
         return ProviderResult.ok(
             data = episodes,
             source = res.data.finalUrl,
-            warnings = if (episodes.isEmpty()) {
-                listOf("No public episodic list was detected on this page.")
-            } else {
-                emptyList()
-            }
+            warnings = combinedWarnings
         )
     }
 
-    override suspend fun getStreams(contentUrl: String): ProviderResult<List<MediaStream>> {
+    override suspend fun getStreams(contentUrl: String): ProviderResult<List<MediaStream>> =
+        getStreams(contentUrl = contentUrl, fallbackTitle = null)
+
+    override suspend fun getStreams(contentUrl: String, fallbackTitle: String?): ProviderResult<List<MediaStream>> {
         val resolver = com.vertex.providerengine.discovery.UniversalStreamResolver(
             requestManager = requestManager,
             metadataExtractor = metadataExtractor,
             spaRenderer = spaRenderer
         )
+        val rewrittenOriginal = rewriteForActiveOrigin(contentUrl)
         val initialResult = resolver.resolveStreams(
-            contentUrl = rewriteForActiveOrigin(contentUrl),
+            contentUrl = rewrittenOriginal,
             config = config.copy(baseUrl = currentBaseUrl()),
             policy = buildSecurityPolicy(requireSameOrigin = false),
             baseHeaders = effectiveHeaders()
         )
-        if (initialResult.success || initialResult.error?.httpStatus !in setOf(404, 410)) {
+        val is404Failure = !initialResult.success && (
+            initialResult.error?.httpStatus in setOf(404, 410) ||
+                initialResult.error?.message?.contains("404") == true
+            )
+        if (!is404Failure) {
             return initialResult
         }
 
-        // Auto-heal 404 stream page URL via the same 4-stage recovery pipeline
-        val (recovered, warnings) = fetchWith404Recovery(contentUrl = contentUrl, fallbackTitle = null)
+        // Auto-heal 404 stream page URL via the full multi-stage recovery pipeline (including fallbackTitle live search)
+        val (recovered, warnings) = fetchWith404Recovery(
+            contentUrl = contentUrl,
+            fallbackTitle = fallbackTitle,
+            mode = RecoveryMode.CONTENT,
+            useCache = true
+        )
         val recoveredData = recovered.data
         if (recovered.success && recoveredData != null) {
             val recoveredUrl = recoveredData.finalUrl
-            if (!recoveredUrl.equals(rewriteForActiveOrigin(contentUrl), ignoreCase = true)) {
+            if (!recoveredUrl.equals(rewrittenOriginal, ignoreCase = true)) {
                 val retried = resolver.resolveStreams(
                     contentUrl = recoveredUrl,
                     config = config.copy(baseUrl = currentBaseUrl()),
@@ -999,16 +1180,29 @@ class DynamicWebsiteProvider(
                 return retried.copy(warnings = (retried.warnings + warnings).distinct())
             } else {
                 val bundle = metadataExtractor.extractFromResponse(recoveredData, config.customRules)
-                if (bundle != null && bundle.streams.isNotEmpty()) {
+                val extractedStreams = if (bundle != null && bundle.streams.isNotEmpty()) {
+                    bundle.streams
+                } else {
+                    val doc = org.jsoup.Jsoup.parse(recoveredData.body, recoveredUrl)
+                    val deep = com.vertex.providerengine.parser.DeepStreamExtractor.extractFromHtmlAndScripts(
+                        document = doc,
+                        rawHtml = recoveredData.body,
+                        baseUrl = recoveredUrl,
+                        userAgent = config.userAgentProfile.headerValue,
+                        customRules = config.customRules
+                    )
+                    deep.streams
+                }
+                if (extractedStreams.isNotEmpty()) {
                     return ProviderResult.ok(
-                        data = bundle.streams,
+                        data = extractedStreams,
                         source = recoveredUrl,
                         warnings = warnings.distinct()
                     )
                 }
             }
         }
-        return initialResult
+        return initialResult.copy(warnings = (initialResult.warnings + warnings).distinct())
     }
 
     fun extractPostsFromResponse(
@@ -1082,7 +1276,105 @@ class DynamicWebsiteProvider(
     }
 
     companion object {
-        private const val MAX_404_PREFIX_PROBES = 10
+        private const val MAX_404_PREFIX_PROBES = 12
+        private const val MAX_404_PAGINATION_PROBES = 7
+
+        fun isSoft404HtmlBody(html: String): Boolean {
+            if (html.isBlank()) return true
+            val headLower = html.take(6000).lowercase(Locale.ROOT)
+            val titleMatch = Regex("<title[^>]*>([^<]{1,140})</title>", RegexOption.IGNORE_CASE).find(headLower)
+            val titleText = titleMatch?.groupValues?.get(1)?.trim().orEmpty()
+            if (titleText.contains("404") ||
+                titleText.contains("page not found") ||
+                titleText.contains("not found") ||
+                titleText.contains("doesn't exist") ||
+                titleText.contains("does not exist")
+            ) {
+                // Confirm across the full document (up to 120 KB) that there is no real movie/video metadata
+                val bodySampleLower = html.take(120_000).lowercase(Locale.ROOT)
+                val hasMediaSignal = bodySampleLower.contains("application/ld+json") ||
+                    bodySampleLower.contains("og:video") ||
+                    bodySampleLower.contains("<video") ||
+                    bodySampleLower.contains(".m3u8") ||
+                    bodySampleLower.contains("<iframe")
+                return !hasMediaSignal
+            }
+            return false
+        }
+
+        fun toggleTrailingSlashUrl(url: String): String? {
+            val basePart = url.substringBefore('?').substringBefore('#')
+            val suffix = url.substring(basePart.length)
+            val origin = try {
+                DomainNormalizer.normalize(basePart).baseOrigin
+            } catch (_: Exception) {
+                return null
+            }
+            if (basePart.length <= origin.length + 1) return null
+            val toggled = if (basePart.endsWith("/")) basePart.trimEnd('/') else "$basePart/"
+            return toggled + suffix
+        }
+
+        fun toggleHtmlExtensionUrl(url: String): String? {
+            val basePart = url.substringBefore('?').substringBefore('#')
+            val suffix = url.substring(basePart.length)
+            val origin = try {
+                DomainNormalizer.normalize(basePart).baseOrigin
+            } catch (_: Exception) {
+                return null
+            }
+            if (basePart.length <= origin.length + 1) return null
+            val trimmed = basePart.trimEnd('/')
+            val lastSeg = trimmed.substringAfterLast('/')
+            if (lastSeg.isEmpty()) return null
+            return when {
+                trimmed.endsWith(".html", ignoreCase = true) -> trimmed.dropLast(5) + suffix
+                trimmed.endsWith(".htm", ignoreCase = true) -> trimmed.dropLast(4) + suffix
+                !lastSeg.contains('.') -> "$trimmed.html$suffix"
+                else -> null
+            }
+        }
+
+        fun lowercasePathUrl(url: String): String? {
+            return try {
+                val uri = java.net.URI(url)
+                val rawPath = uri.rawPath.orEmpty()
+                val lowerPath = rawPath.lowercase(Locale.ROOT)
+                if (rawPath == lowerPath || rawPath.isEmpty()) return null
+                val query = uri.rawQuery?.let { "?$it" }.orEmpty()
+                val port = if (uri.port != -1) ":${uri.port}" else ""
+                "${uri.scheme}://${uri.host}$port$lowerPath$query"
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun toggleWwwHostUrl(url: String): String? {
+            return try {
+                val uri = java.net.URI(url)
+                val scheme = uri.scheme?.lowercase(Locale.ROOT) ?: return null
+                val host = uri.host?.lowercase(Locale.ROOT) ?: return null
+                // Never toggle www. on localhost, IPv4, or IPv6 hosts
+                if (host == "localhost" ||
+                    host.contains(':') ||
+                    Regex("^\\d+\\.\\d+\\.\\d+\\.\\d+$").matches(host) ||
+                    !host.contains('.')
+                ) {
+                    return null
+                }
+                val newHost = if (host.startsWith("www.")) {
+                    host.removePrefix("www.")
+                } else {
+                    "www.$host"
+                }
+                val port = if (uri.port != -1) ":${uri.port}" else ""
+                val rawPath = uri.rawPath.orEmpty()
+                val rawQuery = uri.rawQuery?.let { "?$it" }.orEmpty()
+                "$scheme://$newHost$port$rawPath$rawQuery"
+            } catch (_: Exception) {
+                null
+            }
+        }
 
         fun deduplicatePosts(posts: List<MediaPost>): List<MediaPost> {
             val byUrl = LinkedHashMap<String, MediaPost>()

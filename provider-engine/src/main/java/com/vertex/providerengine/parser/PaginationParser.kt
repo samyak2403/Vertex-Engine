@@ -124,6 +124,42 @@ object PaginationParser {
         }
     }
 
+    /**
+     * Generates deduplicated fallback pagination URLs when the primary page 2+ URL returns HTTP 404.
+     * Covers query-param (?page=, ?p=, ?paged=, ?pg=) and path-segment (/page/N, /page/N/, /N/, /N) sites.
+     */
+    fun buildFallbackPageUrls(baseUrl: String, page: Int, paginationInfo: PaginationInfo): List<String> {
+        if (page <= 1) return emptyList()
+        val candidates = linkedSetOf<String>()
+        val baseNoQuery = baseUrl.substringBefore('?').substringBefore('#')
+            .replace(Regex("/page/\\d+/?$", RegexOption.IGNORE_CASE), "")
+            .trimEnd('/')
+        val query = baseUrl.substringAfter('?', missingDelimiterValue = "").substringBefore('#')
+        val querySuffix = if (query.isNotEmpty()) "?$query" else ""
+
+        // Query-parameter patterns
+        val paramOrder = buildList {
+            paginationInfo.pageQueryParam?.let(::add)
+            add("page")
+            add("p")
+            add("paged")
+            add("pg")
+        }.distinct()
+        for (param in paramOrder) {
+            candidates.add(appendOrReplaceQueryParam(baseUrl, param, page.toString()))
+        }
+
+        // Path-segment patterns
+        candidates.add("$baseNoQuery/page/$page$querySuffix")
+        candidates.add("$baseNoQuery/page/$page/$querySuffix")
+        candidates.add("$baseNoQuery/$page/$querySuffix")
+        candidates.add("$baseNoQuery/$page$querySuffix")
+
+        return candidates.filterNot {
+            it.trimEnd('/').equals(baseUrl.trimEnd('/'), ignoreCase = true)
+        }
+    }
+
     private fun isNextUrlScopedToBase(baseUrl: String, nextUrl: String): Boolean {
         return try {
             val baseUri = URI(baseUrl)

@@ -157,16 +157,17 @@ class MetadataExtractor {
             ?: doc.selectFirst("article p, main p, [class~=(?i)(synopsis|description)]")
                 ?.text()?.trim()?.takeIf { it.length >= 15 }
 
+        val effectiveBase = bundle.effectiveBaseUrl.ifBlank { url }
         val poster = ld?.poster ?: og.image
             ?: doc.selectFirst("article img, main img")?.let {
-                com.vertex.providerengine.parser.UniversalDomExtractor.extractImageFromElement(it, url)
+                com.vertex.providerengine.parser.UniversalDomExtractor.extractImageFromElement(it, effectiveBase)
             }
         val backdrop = ld?.backdrop ?: og.image ?: poster
         val releaseDate = ld?.releaseDate ?: og.releaseDate
         val releaseYear = ld?.releaseYear ?: releaseDate?.take(4)?.toIntOrNull()
         val duration = ld?.duration ?: og.duration?.let { JsonLdParser.formatIsoDuration(it) }
         val language = ld?.language ?: og.locale
-        val htmlEpisodes = extractEpisodesFromHtmlLinks(doc, url)
+        val htmlEpisodes = extractEpisodesFromHtmlLinks(doc, effectiveBase)
         val episodes = (bundle.jsonLd.episodes + htmlEpisodes).distinctBy { it.episodeUrl }
         val streams = (bundle.extractedStreams + (ld?.discoveredStreams.orEmpty())).distinctBy { it.url }
 
@@ -183,7 +184,7 @@ class MetadataExtractor {
         val vertexExtra = VertexMetaLinkExtractor.extract(
             document = doc,
             rawHtml = html,
-            baseUrl = url,
+            baseUrl = effectiveBase,
             contentType = contentType,
             discoveredStreams = streams,
             embedCandidates = bundle.embedCandidates

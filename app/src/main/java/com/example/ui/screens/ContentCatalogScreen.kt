@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.ui.components.AllCategoriesBottomSheet
+import com.example.ui.components.EndpointFallbackCard
 import com.example.ui.components.HomeCategoryRailsList
 import com.example.ui.components.MediaPosterCard
 import com.example.ui.components.OpenLiveCategoryBrowserButton
@@ -393,9 +394,9 @@ fun ContentCatalogScreen(
                 }
             }
 
-            uiState.catalogError?.let { err ->
+            if (uiState.catalogError != null && filteredPosts.isNotEmpty()) {
                 Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)) {
-                    StudioWarningBanner(message = err, isError = true)
+                    StudioWarningBanner(message = uiState.catalogError, isError = true)
                 }
             }
 
@@ -429,6 +430,28 @@ fun ContentCatalogScreen(
                         onQuickPlay = onQuickPlay,
                         onOpenCategoryPost = onOpenCategoryPost
                     )
+                }
+
+                filteredPosts.isEmpty() && uiState.catalogError != null -> {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(16.dp),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        val liveUrl = uiState.activeBrowseUrl
+                        EndpointFallbackCard(
+                            errorMessage = uiState.catalogError,
+                            targetUrl = liveUrl,
+                            title = stringResource(R.string.fallback_catalog_unavailable_title),
+                            onOpenLiveBrowser = liveUrl?.let { url ->
+                                { onOpenCategoryInLiveBrowser(url, activeTitle) }
+                            },
+                            onSearchProvider = onOpenSearch,
+                            onRetry = onRefreshCatalog,
+                            testTagPrefix = "catalog_fallback"
+                        )
+                    }
                 }
 
                 filteredPosts.isEmpty() -> {

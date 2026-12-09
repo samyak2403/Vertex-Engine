@@ -36,4 +36,7 @@ interface Provider {
     suspend fun getEpisodes(seasonUrl: String): ProviderResult<List<Episode>>
 
     suspend fun getStreams(contentUrl: String): ProviderResult<List<MediaStream>>
+
+    suspend fun getStreams(contentUrl: String, fallbackTitle: String?): ProviderResult<List<MediaStream>> =
+        getStreams(contentUrl)
 }
