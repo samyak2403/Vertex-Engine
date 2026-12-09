@@ -1,10 +1,13 @@
 package com.vertex.providerengine.discovery
 
+import com.vertex.providerengine.models.ErrorCode
+import com.vertex.providerengine.models.MediaMetadata
 import com.vertex.providerengine.models.MediaStream
 import com.vertex.providerengine.models.ProviderConfig
 import com.vertex.providerengine.models.ProviderResult
 import com.vertex.providerengine.models.StreamFormat
 import com.vertex.providerengine.models.WebViewMode
+import com.vertex.providerengine.network.DomainNormalizer
 import com.vertex.providerengine.network.NetworkSecurityPolicy
 import com.vertex.providerengine.network.RequestManager
 import com.vertex.providerengine.network.ResponseMediaKind
@@ -12,15 +15,17 @@ import com.vertex.providerengine.network.UrlValidationResult
 import com.vertex.providerengine.network.UrlValidator
 import com.vertex.providerengine.parser.DeepStreamExtractor
 import com.vertex.providerengine.parser.EmbedCandidate
+import com.vertex.providerengine.parser.PackedJsUnpacker
 import org.jsoup.Jsoup
 
 /**
  * 5-Stage Universal Stream Resolution Pipeline:
- * 1. Direct media / playlist URL check
- * 2. Deep HTML5, script unescape, player config, Base64/URL-decode, JSON-LD & hydration extraction
- * 3. Recursive SSRF-validated iframe & server-link resolver (max depth 2, max 6 hops)
- * 4. Headless WebView active network sniffer (page + top discovered player embeds)
- * 5. Rank, deduplicate, attach Referer/Origin/User-Agent headers, and append EMBED fallbacks
+ * 1. Direct media / playlist URL & query-redirect unwrap check
+ * 2. Deep HTML5, script unescape, player config, Base64/URL-decode, JSON-LD, hydration & quality linkList extraction
+ *    (plus binary MKV/MP4/WebM redirect promotion when the endpoint redirects directly to a video file)
+ * 3. Recursive SSRF-validated multi-hop iframe, redirector, safe public form gateway & mirror resolver (max depth 5, max 14 hops)
+ * 4. Headless WebView active network sniffer (page + top discovered player/mirror embeds)
+ * 5. Pre-flight byte probe, ranking, Referer/Origin/User-Agent header binding, and labeled EMBED mirror fallbacks
  */
 class UniversalStreamResolver(
     private val requestManager: RequestManager,
@@ -37,9 +42,16 @@ class UniversalStreamResolver(
     ): ProviderResult<List<MediaStream>> {
         val userAgent = config.userAgentProfile.headerValue
 
-        // Stage 1: Direct playable stream URL shortcut
-        if (DeepStreamExtractor.looksLikePlayableStream(contentUrl)) {
-            val direct = metadataExtractor.extractFromDirectStreamUrl(contentUrl).streams.map { stream ->
+        // Stage 1: Direct playable stream URL shortcut (including query-encoded redirector links to direct files)
+        val stage1DirectUrl = when {
+            DeepStreamExtractor.looksLikePlayableStream(contentUrl) -> contentUrl
+            else -> PackedJsUnpacker.extractQueryRedirectTarget(contentUrl)?.takeIf { decoded ->
+                DeepStreamExtractor.looksLikePlayableStream(decoded) &&
+                    UrlValidator.validate(decoded, policy) is UrlValidationResult.Valid
+            }
+        }
+        if (stage1DirectUrl != null) {
+            val direct = metadataExtractor.extractFromDirectStreamUrl(stage1DirectUrl).streams.map { stream ->
                 stream.copy(
                     headers = DeepStreamExtractor.buildPlaybackHeaders(
                         sourcePageUrl = config.baseUrl,
@@ -49,7 +61,7 @@ class UniversalStreamResolver(
                     sourceOrigin = "DIRECT"
                 )
             }
-            return ProviderResult.ok(data = direct, source = contentUrl)
+            return ProviderResult.ok(data = direct, source = stage1DirectUrl)
         }
 
         val trace = mutableListOf<String>()
@@ -109,6 +121,25 @@ class UniversalStreamResolver(
         }
 
         if (!res.success || res.data == null) {
+            // Stage 2 Binary Video Redirect Recovery: URL redirected straight to a video/MKV/MP4/octet-stream file
+            if (isPotentialBinaryVideoError(res.error?.code)) {
+                val binaryTargetUrl = res.error?.url?.takeIf { it.isNotBlank() } ?: contentUrl
+                val binaryStream = streamHealthProber.probeDirectBinaryStream(
+                    candidateUrl = binaryTargetUrl,
+                    serverLabel = "Direct Media Stream",
+                    sourcePageUrl = config.baseUrl,
+                    userAgent = userAgent,
+                    policy = policy,
+                    existingHeaders = baseHeaders,
+                    originTag = "DIRECT"
+                )
+                if (binaryStream != null) {
+                    return ProviderResult.ok(
+                        data = listOf(binaryStream),
+                        source = binaryStream.url
+                    )
+                }
+            }
             return ProviderResult(
                 success = false,
                 data = null,
@@ -122,7 +153,7 @@ class UniversalStreamResolver(
             com.vertex.providerengine.provider.DynamicWebsiteProvider.isSoft404HtmlBody(res.data.body)
         ) {
             return ProviderResult.failure(
-                code = com.vertex.providerengine.models.ErrorCode.HTTP_ERROR,
+                code = ErrorCode.HTTP_ERROR,
                 message = "Endpoint not found (HTTP 404).",
                 source = res.data.finalUrl,
                 httpStatus = 404,
@@ -142,8 +173,16 @@ class UniversalStreamResolver(
                     )
                 }
             )
-            extracted.embedCandidates.forEach { allEmbedCandidates.putIfAbsent(it.url, it) }
+            extracted.embedCandidates.forEach { allEmbedCandidates.putIfAbsent(candidateKey(it), it) }
             extensionlessCandidates.addAll(extracted.extensionlessStreamCandidates)
+            // Bridge quality/mirror link groups (480p/720p/1080p/4K, Watch Online, Direct Download, etc.)
+            bridgeMetadataLinkList(
+                metadata = extracted.metadata,
+                pageUrl = pageUrl,
+                userAgent = userAgent,
+                rawStreams = rawStreams,
+                allEmbedCandidates = allEmbedCandidates
+            )
         } else if (res.data.mediaKind == ResponseMediaKind.HTML || res.data.mediaKind == ResponseMediaKind.TEXT) {
             // Even bare embed pages without <title>/<h1> must still be scanned for scripts & iframes
             val doc = Jsoup.parse(res.data.body, pageUrl)
@@ -156,21 +195,21 @@ class UniversalStreamResolver(
                 originTag = "SCRIPT"
             )
             rawStreams.addAll(deep.streams)
-            deep.embedCandidates.forEach { allEmbedCandidates.putIfAbsent(it.url, it) }
+            deep.embedCandidates.forEach { allEmbedCandidates.putIfAbsent(candidateKey(it), it) }
             extensionlessCandidates.addAll(deep.extensionlessCandidates)
         }
 
         val stage2Playable = countPlayable(rawStreams)
-        trace.add("Stage 1-2 (Page & Scripts): $stage2Playable stream(s), ${allEmbedCandidates.size} embed candidate(s).")
+        trace.add("Stage 1-2 (Page & Scripts): $stage2Playable stream(s), ${allEmbedCandidates.size} embed/mirror candidate(s).")
 
-        // Stage 3: Recursive iframe & server-link resolver (when no direct playable stream found yet)
-        val visitedEmbeds = hashSetOf(pageUrl)
+        // Stage 3: Recursive multi-hop iframe, redirector, safe form gateway & mirror resolver
+        val visitedKeys = hashSetOf(pageUrl)
         var embedsFetched = 0
 
         if (countPlayable(rawStreams) == 0 && allEmbedCandidates.isNotEmpty()) {
             embedsFetched = resolveEmbedsRecursively(
                 initialCandidates = allEmbedCandidates.values.sortedByDescending { it.priority },
-                visitedUrls = visitedEmbeds,
+                visitedKeys = visitedKeys,
                 allEmbedCandidates = allEmbedCandidates,
                 outputStreams = rawStreams,
                 extensionlessCandidates = extensionlessCandidates,
@@ -179,7 +218,7 @@ class UniversalStreamResolver(
                 baseHeaders = baseHeaders,
                 userAgent = userAgent
             )
-            trace.add("Stage 3 (Recursive Iframes): checked $embedsFetched embed(s), total ${countPlayable(rawStreams)} stream(s).")
+            trace.add("Stage 3 (Multi-Hop & Mirrors): checked $embedsFetched hop(s), total ${countPlayable(rawStreams)} stream(s).")
         }
 
         // Stage 4: Active Headless WebView Network Sniffer Fallback
@@ -189,8 +228,9 @@ class UniversalStreamResolver(
             spaRenderer != null
         ) {
             val sniffTargets = mutableListOf(pageUrl)
-            // Also sniff top discovered player embed iframes if main page didn't expose streams
+            // Also sniff top discovered player/mirror embeds if main page didn't expose streams
             allEmbedCandidates.values
+                .filter { it.formPostFields.isNullOrEmpty() }
                 .sortedByDescending { it.priority }
                 .take(MAX_HEADLESS_EMBED_SNIFFS)
                 .forEach { sniffTargets.add(it.url) }
@@ -215,11 +255,11 @@ class UniversalStreamResolver(
                     allEmbedCandidates = allEmbedCandidates
                 )
 
-                // If the headless render revealed brand-new iframe embeds, try fetching up to 2 of them
+                // If the headless render revealed brand-new embeds/hops, try following up to 3 of them
                 if (countPlayable(rawStreams) == 0 && newlyDiscoveredFromSpa.isNotEmpty() && embedsFetched < MAX_EMBED_FETCHES) {
                     embedsFetched += resolveEmbedsRecursively(
-                        initialCandidates = newlyDiscoveredFromSpa.take(2),
-                        visitedUrls = visitedEmbeds,
+                        initialCandidates = newlyDiscoveredFromSpa.take(3),
+                        visitedKeys = visitedKeys,
                         allEmbedCandidates = allEmbedCandidates,
                         outputStreams = rawStreams,
                         extensionlessCandidates = extensionlessCandidates,
@@ -270,17 +310,22 @@ class UniversalStreamResolver(
         val rankedPlayable = DeepStreamExtractor.rankStreams(probedPlayable)
 
         val embedFallbacks = allEmbedCandidates.values
+            .filter { it.formPostFields.isNullOrEmpty() }
             .sortedByDescending { it.priority }
+            .distinctBy { it.url }
             .filter { candidate ->
                 UrlValidator.validate(candidate.url, policy) is UrlValidationResult.Valid
             }
             .take(MAX_EMBED_FALLBACKS)
             .mapIndexed { idx, candidate ->
+                val inferredQuality = DeepStreamExtractor.inferQualityFromUrl(candidate.label)
+                    ?: DeepStreamExtractor.inferQualityFromUrl(candidate.url)
+                    ?: "Mirror / Web Player"
                 MediaStream(
                     id = "embed_${candidate.url.hashCode()}_$idx",
                     server = candidate.label,
                     url = candidate.url,
-                    quality = "Web Player",
+                    quality = inferredQuality,
                     format = StreamFormat.EMBED,
                     headers = DeepStreamExtractor.buildPlaybackHeaders(
                         sourcePageUrl = candidate.parentUrl,
@@ -295,7 +340,7 @@ class UniversalStreamResolver(
         val warnings = when {
             rankedPlayable.isNotEmpty() -> emptyList()
             embedFallbacks.isNotEmpty() -> listOf(
-                "No direct HLS/DASH/MP4 manifest was exposed before playback; ${embedFallbacks.size} embedded player(s) ready for Live Sniffer capture."
+                "No direct HLS/DASH/MP4 manifest was exposed statically; ${embedFallbacks.size} mirror/player link(s) ready in Live Sniffer."
             ) + trace
             else -> listOf(
                 "No direct stream was exposed statically. Use the Live WebView Stream Sniffer to press Play and capture streams in real time."
@@ -309,9 +354,102 @@ class UniversalStreamResolver(
         )
     }
 
+    private fun bridgeMetadataLinkList(
+        metadata: MediaMetadata,
+        pageUrl: String,
+        userAgent: String,
+        rawStreams: MutableList<MediaStream>,
+        allEmbedCandidates: MutableMap<String, EmbedCandidate>
+    ) {
+        if (metadata.linkList.isEmpty()) return
+        val defaultHeaders = DeepStreamExtractor.buildPlaybackHeaders(pageUrl, userAgent)
+
+        metadata.linkList.forEach { group ->
+            val groupQuality = group.quality?.takeIf { it.isNotBlank() }
+            val linksToBridge = buildList {
+                group.directLinks.forEach { dl ->
+                    val baseTitle = dl.title.trim().ifBlank { group.title.trim() }
+                    val q = dl.quality?.takeIf { it.isNotBlank() } ?: groupQuality
+                    val label = if (q != null && !baseTitle.contains(q, ignoreCase = true)) {
+                        "$q • $baseTitle"
+                    } else {
+                        baseTitle
+                    }.take(46)
+                    add(dl.link to label)
+                }
+                if (group.directLinks.isEmpty() && !group.episodesLink.isNullOrBlank()) {
+                    val label = group.title.trim().ifBlank { groupQuality ?: "Server Mirror" }.take(46)
+                    add(group.episodesLink to label)
+                }
+            }
+
+            linksToBridge.forEach { (rawLink, label) ->
+                val resolved = DomainNormalizer.resolveRelativeUrl(pageUrl, rawLink) ?: return@forEach
+                if (resolved.equals(pageUrl, ignoreCase = true) || DeepStreamExtractor.isBlockedEmbedUrl(resolved)) {
+                    return@forEach
+                }
+
+                // Check direct playable link first
+                val directFormat = DeepStreamExtractor.classifyStreamFormat(resolved)
+                if (DeepStreamExtractor.isPlayableDirectFormat(directFormat)) {
+                    rawStreams.add(
+                        MediaStream(
+                            id = "linklist_${resolved.hashCode()}",
+                            server = label.ifBlank { "Direct ${directFormat.name}" },
+                            url = resolved,
+                            quality = DeepStreamExtractor.inferQualityFromUrl(label)
+                                ?: DeepStreamExtractor.inferQualityFromUrl(resolved),
+                            format = directFormat,
+                            headers = defaultHeaders,
+                            sourceOrigin = "DIRECT"
+                        )
+                    )
+                    return@forEach
+                }
+
+                // Unwrap query-parameter redirects (?r=aHR0c..., ?url=https%3A...) immediately
+                val decodedTarget = PackedJsUnpacker.extractQueryRedirectTarget(resolved)
+                if (decodedTarget != null && !decodedTarget.equals(pageUrl, ignoreCase = true)) {
+                    val decodedFmt = DeepStreamExtractor.classifyStreamFormat(decodedTarget)
+                    if (DeepStreamExtractor.isPlayableDirectFormat(decodedFmt)) {
+                        rawStreams.add(
+                            MediaStream(
+                                id = "linklist_dec_${decodedTarget.hashCode()}",
+                                server = label.ifBlank { "Decoded ${decodedFmt.name}" },
+                                url = decodedTarget,
+                                quality = DeepStreamExtractor.inferQualityFromUrl(label)
+                                    ?: DeepStreamExtractor.inferQualityFromUrl(decodedTarget),
+                                format = decodedFmt,
+                                headers = defaultHeaders,
+                                sourceOrigin = "DECODED"
+                            )
+                        )
+                        return@forEach
+                    } else if (!DeepStreamExtractor.isBlockedEmbedUrl(decodedTarget)) {
+                        val decodedCandidate = EmbedCandidate(
+                            url = decodedTarget,
+                            label = label,
+                            parentUrl = pageUrl,
+                            priority = 9
+                        )
+                        allEmbedCandidates.putIfAbsent(candidateKey(decodedCandidate), decodedCandidate)
+                    }
+                }
+
+                val candidate = EmbedCandidate(
+                    url = resolved,
+                    label = label,
+                    parentUrl = pageUrl,
+                    priority = 7
+                )
+                allEmbedCandidates.putIfAbsent(candidateKey(candidate), candidate)
+            }
+        }
+    }
+
     private suspend fun resolveEmbedsRecursively(
         initialCandidates: List<EmbedCandidate>,
-        visitedUrls: MutableSet<String>,
+        visitedKeys: MutableSet<String>,
         allEmbedCandidates: MutableMap<String, EmbedCandidate>,
         outputStreams: MutableList<MediaStream>,
         extensionlessCandidates: MutableSet<String>,
@@ -327,7 +465,8 @@ class UniversalStreamResolver(
         var fetchedCount = 0
         while (queue.isNotEmpty() && fetchedCount < maxFetchesRemaining) {
             val (candidate, depth) = queue.removeFirst()
-            if (!visitedUrls.add(candidate.url)) continue
+            val visitKey = candidateKey(candidate)
+            if (!visitedKeys.add(visitKey)) continue
 
             val validation = UrlValidator.validate(candidate.url, policy)
             if (validation !is UrlValidationResult.Valid) continue
@@ -339,17 +478,64 @@ class UniversalStreamResolver(
             }
 
             fetchedCount++
-            val embedRes = fetchWithUaAndRedirectFallback(
-                url = candidate.url,
-                config = config,
-                policy = policy,
-                headers = embedHeaders,
-                useCache = true
-            )
-            if (!embedRes.success || embedRes.data == null) continue
+            val embedRes = if (candidate.formPostFields != null) {
+                requestManager.postForm(
+                    url = candidate.url,
+                    formFields = candidate.formPostFields,
+                    policy = policy,
+                    customHeaders = embedHeaders
+                )
+            } else {
+                fetchWithUaAndRedirectFallback(
+                    url = candidate.url,
+                    config = config,
+                    policy = policy,
+                    headers = embedHeaders,
+                    useCache = true
+                )
+            }
+
+            if (!embedRes.success || embedRes.data == null) {
+                // Binary Video Redirect Recovery: hop redirected straight to MKV/MP4/WebM/octet-stream video!
+                if (isPotentialBinaryVideoError(embedRes.error?.code)) {
+                    val binaryTargetUrl = embedRes.error?.url?.takeIf { it.isNotBlank() } ?: candidate.url
+                    val binaryStream = streamHealthProber.probeDirectBinaryStream(
+                        candidateUrl = binaryTargetUrl,
+                        serverLabel = candidate.label,
+                        sourcePageUrl = candidate.parentUrl,
+                        userAgent = userAgent,
+                        policy = policy,
+                        existingHeaders = embedHeaders,
+                        originTag = "IFRAME"
+                    )
+                    if (binaryStream != null) {
+                        outputStreams.add(binaryStream)
+                    }
+                }
+                continue
+            }
 
             val embedFinalUrl = embedRes.data.finalUrl
-            visitedUrls.add(embedFinalUrl)
+            if (candidate.formPostFields.isNullOrEmpty()) {
+                visitedKeys.add(embedFinalUrl)
+            }
+
+            // If HTTP redirect landed on a direct playable URL, capture it immediately
+            val finalUrlFormat = DeepStreamExtractor.classifyStreamFormat(embedFinalUrl)
+            if (DeepStreamExtractor.isPlayableDirectFormat(finalUrlFormat)) {
+                outputStreams.add(
+                    MediaStream(
+                        id = "hop_final_${embedFinalUrl.hashCode()}",
+                        server = "${candidate.label} (${finalUrlFormat.name})",
+                        url = embedFinalUrl,
+                        quality = DeepStreamExtractor.inferQualityFromUrl(candidate.label)
+                            ?: DeepStreamExtractor.inferQualityFromUrl(embedFinalUrl),
+                        format = finalUrlFormat,
+                        headers = DeepStreamExtractor.buildPlaybackHeaders(candidate.parentUrl, userAgent, embedHeaders),
+                        sourceOrigin = "IFRAME"
+                    )
+                )
+            }
 
             when (embedRes.data.mediaKind) {
                 ResponseMediaKind.M3U_PLAYLIST,
@@ -366,6 +552,36 @@ class UniversalStreamResolver(
                             )
                         )
                     }
+                    if (embedRes.data.mediaKind == ResponseMediaKind.JSON) {
+                        extractJsonMirrorHopUrls(embedRes.data.body, embedFinalUrl).forEach { jsonUrl ->
+                            val fmt = DeepStreamExtractor.classifyStreamFormat(jsonUrl)
+                            if (DeepStreamExtractor.isPlayableDirectFormat(fmt)) {
+                                outputStreams.add(
+                                    MediaStream(
+                                        id = "json_hop_${jsonUrl.hashCode()}",
+                                        server = "${candidate.label} (${fmt.name})",
+                                        url = jsonUrl,
+                                        quality = DeepStreamExtractor.inferQualityFromUrl(candidate.label)
+                                            ?: DeepStreamExtractor.inferQualityFromUrl(jsonUrl),
+                                        format = fmt,
+                                        headers = DeepStreamExtractor.buildPlaybackHeaders(embedFinalUrl, userAgent),
+                                        sourceOrigin = "IFRAME"
+                                    )
+                                )
+                            } else if (depth < MAX_EMBED_DEPTH && !DeepStreamExtractor.isBlockedEmbedUrl(jsonUrl)) {
+                                val nextCand = EmbedCandidate(
+                                    url = jsonUrl,
+                                    label = candidate.label,
+                                    parentUrl = embedFinalUrl,
+                                    priority = 9
+                                )
+                                allEmbedCandidates.putIfAbsent(candidateKey(nextCand), nextCand)
+                                if (candidateKey(nextCand) !in visitedKeys) {
+                                    queue.addLast(nextCand to (depth + 1))
+                                }
+                            }
+                        }
+                    }
                 }
                 else -> {
                     val doc = Jsoup.parse(embedRes.data.body, embedFinalUrl)
@@ -381,6 +597,7 @@ class UniversalStreamResolver(
                         outputStreams.add(
                             s.copy(
                                 server = "${candidate.label} (${s.format.name})",
+                                quality = s.quality ?: DeepStreamExtractor.inferQualityFromUrl(candidate.label),
                                 headers = DeepStreamExtractor.buildPlaybackHeaders(embedFinalUrl, userAgent, s.headers),
                                 sourceOrigin = "IFRAME"
                             )
@@ -388,9 +605,11 @@ class UniversalStreamResolver(
                     }
                     extensionlessCandidates.addAll(deep.extensionlessCandidates)
                     deep.embedCandidates.forEach { nested ->
-                        allEmbedCandidates.putIfAbsent(nested.url, nested)
-                        if (depth < MAX_EMBED_DEPTH && nested.url !in visitedUrls) {
-                            queue.addLast(nested to (depth + 1))
+                        val enrichedNested = propagateQualityLabel(parentLabel = candidate.label, nested = nested)
+                        val nestedKey = candidateKey(enrichedNested)
+                        allEmbedCandidates.putIfAbsent(nestedKey, enrichedNested)
+                        if (depth < MAX_EMBED_DEPTH && nestedKey !in visitedKeys) {
+                            queue.addLast(enrichedNested to (depth + 1))
                         }
                     }
                 }
@@ -400,6 +619,36 @@ class UniversalStreamResolver(
         }
 
         return fetchedCount
+    }
+
+    private fun extractJsonMirrorHopUrls(jsonBody: String, baseUrl: String): List<String> {
+        val unescaped = DeepStreamExtractor.unescapeWebPayload(jsonBody)
+        val urls = linkedSetOf<String>()
+        JSON_MIRROR_URL_REGEX.findAll(unescaped).take(8).forEach { match ->
+            val raw = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            val resolved = DomainNormalizer.resolveRelativeUrl(baseUrl, raw) ?: return@forEach
+            if (!resolved.equals(baseUrl, ignoreCase = true) && !DeepStreamExtractor.isBlockedEmbedUrl(resolved)) {
+                urls.add(resolved)
+            }
+        }
+        return urls.toList()
+    }
+
+    private fun propagateQualityLabel(parentLabel: String, nested: EmbedCandidate): EmbedCandidate {
+        val parentQuality = DeepStreamExtractor.inferQualityFromUrl(parentLabel) ?: return nested
+        if (nested.label.contains(parentQuality, ignoreCase = true)) return nested
+        return nested.copy(label = "$parentQuality • ${nested.label}".take(46))
+    }
+
+    private fun candidateKey(candidate: EmbedCandidate): String {
+        val fields = candidate.formPostFields
+        if (fields.isNullOrEmpty()) return candidate.url
+        val sig = fields.entries.sortedBy { it.key }.joinToString("&") { "${it.key}=${it.value}" }
+        return "${candidate.url}#POST:$sig"
+    }
+
+    private fun isPotentialBinaryVideoError(code: ErrorCode?): Boolean {
+        return code == ErrorCode.UNSUPPORTED_CONTENT_TYPE || code == ErrorCode.PAYLOAD_TOO_LARGE
     }
 
     private fun collectFromSpaRender(
@@ -469,7 +718,7 @@ class UniversalStreamResolver(
             )
             outputStreams.addAll(deep.streams)
             deep.embedCandidates.forEach { candidate ->
-                if (allEmbedCandidates.putIfAbsent(candidate.url, candidate) == null) {
+                if (allEmbedCandidates.putIfAbsent(candidateKey(candidate), candidate) == null) {
                     newlyFoundEmbeds.add(candidate)
                 }
             }
@@ -484,7 +733,7 @@ class UniversalStreamResolver(
                     parentUrl = targetUrl,
                     priority = 8
                 )
-                if (allEmbedCandidates.putIfAbsent(embedUrl, candidate) == null) {
+                if (allEmbedCandidates.putIfAbsent(candidateKey(candidate), candidate) == null) {
                     newlyFoundEmbeds.add(candidate)
                 }
             }
@@ -550,9 +799,14 @@ class UniversalStreamResolver(
     }
 
     companion object {
-        private const val MAX_EMBED_DEPTH = 3
-        private const val MAX_EMBED_FETCHES = 8
-        private const val MAX_HEADLESS_EMBED_SNIFFS = 2
-        private const val MAX_EMBED_FALLBACKS = 6
+        private const val MAX_EMBED_DEPTH = 5
+        private const val MAX_EMBED_FETCHES = 14
+        private const val MAX_HEADLESS_EMBED_SNIFFS = 3
+        private const val MAX_EMBED_FALLBACKS = 12
+
+        private val JSON_MIRROR_URL_REGEX = Regex(
+            """["'](?:url|link|download_url|downloadUrl|direct_url|directUrl|file|stream|stream_url|streamUrl|source)["']\s*:\s*["'](https?://[^"'\s<>]{6,1500})["']""",
+            RegexOption.IGNORE_CASE
+        )
     }
 }

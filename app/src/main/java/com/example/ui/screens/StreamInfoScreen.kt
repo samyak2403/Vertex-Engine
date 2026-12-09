@@ -244,7 +244,7 @@ fun StreamInfoScreen(
                                     StudioEmptyState(
                                         icon = Icons.Default.VideocamOff,
                                         title = "No Direct Stream Found Yet",
-                                        body = "This website loads its video stream dynamically after pressing Play or inside a JS player. Launch the built-in Live Sniffer to tap Play and capture the stream URL automatically."
+                                        body = "This website serves its video behind an interactive player or multi-step mirror. Open the built-in Live Sniffer to tap a quality/mirror chip and capture direct HLS/MP4/MKV streams automatically."
                                     )
                                 }
                                 Row(
@@ -296,7 +296,7 @@ fun StreamInfoScreen(
                             item {
                                 StudioSectionHeader(
                                     title = "Discovered & Captured Streams",
-                                    trailing = "${playableStreams.size} DIRECT • ${embedOptions.size} EMBED"
+                                    trailing = "${playableStreams.size} DIRECT • ${embedOptions.size} MIRROR"
                                 )
                             }
 

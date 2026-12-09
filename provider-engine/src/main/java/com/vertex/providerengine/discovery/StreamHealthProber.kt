@@ -120,7 +120,8 @@ class StreamHealthProber(
             url = probe.finalUrl,
             contentType = probe.contentType,
             bytes = probe.sampleBytes,
-            fallbackFormat = StreamFormat.UNKNOWN
+            fallbackFormat = StreamFormat.UNKNOWN,
+            contentDisposition = probe.contentDisposition
         )
         if (inspected.isHtmlErrorPage || !DeepStreamExtractor.isPlayableDirectFormat(inspected.format)) {
             return null
@@ -128,6 +129,7 @@ class StreamHealthProber(
 
         val quality = inspected.maxResolutionHeight?.let { "${it}p" }
             ?: DeepStreamExtractor.inferQualityFromUrl(probe.finalUrl)
+            ?: extractFilenameFromDisposition(probe.contentDisposition)?.let { DeepStreamExtractor.inferQualityFromUrl(it) }
 
         return MediaStream(
             id = "probed_ext_${probe.finalUrl.hashCode()}",
@@ -179,7 +181,8 @@ class StreamHealthProber(
             url = probe.finalUrl,
             contentType = probe.contentType,
             bytes = probe.sampleBytes,
-            fallbackFormat = stream.format
+            fallbackFormat = stream.format,
+            contentDisposition = probe.contentDisposition
         )
 
         if (inspected.isHtmlErrorPage) {
@@ -229,10 +232,88 @@ class StreamHealthProber(
         )
     }
 
+    /**
+     * Probes a URL whose regular HTML fetch failed with UNSUPPORTED_CONTENT_TYPE or PAYLOAD_TOO_LARGE
+     * (commonly a direct 302 redirect to a large MKV/MP4/WebM file or CDN video attachment).
+     * Returns a verified direct [MediaStream] if real playable video/audio/manifest bytes are confirmed.
+     */
+    suspend fun probeDirectBinaryStream(
+        candidateUrl: String,
+        serverLabel: String,
+        sourcePageUrl: String,
+        userAgent: String,
+        policy: NetworkSecurityPolicy,
+        existingHeaders: Map<String, String> = emptyMap(),
+        originTag: String = "DIRECT"
+    ): MediaStream? {
+        val headers = DeepStreamExtractor.buildPlaybackHeaders(sourcePageUrl, userAgent, existingHeaders)
+        val probe = requestManager.probeStreamHead(
+            url = candidateUrl,
+            policy = policy,
+            customHeaders = headers
+        )
+        if (!probe.reachedServer || probe.statusCode !in 200..299) return null
+
+        val inspected = inspectSampleBytes(
+            url = probe.finalUrl,
+            contentType = probe.contentType,
+            bytes = probe.sampleBytes,
+            fallbackFormat = StreamFormat.UNKNOWN,
+            contentDisposition = probe.contentDisposition
+        )
+        if (inspected.isHtmlErrorPage || !DeepStreamExtractor.isPlayableDirectFormat(inspected.format)) {
+            return null
+        }
+
+        val dispositionFile = extractFilenameFromDisposition(probe.contentDisposition)
+        val quality = inspected.maxResolutionHeight?.let { "${it}p" }
+            ?: DeepStreamExtractor.inferQualityFromUrl(probe.finalUrl)
+            ?: dispositionFile?.let { DeepStreamExtractor.inferQualityFromUrl(it) }
+            ?: DeepStreamExtractor.inferQualityFromUrl(serverLabel)
+        val resolvedHeight = inspected.maxResolutionHeight ?: DeepStreamExtractor.parseResolutionHeight(quality)
+
+        return MediaStream(
+            id = "bin_stream_${probe.finalUrl.hashCode()}",
+            server = serverLabel.ifBlank { "Direct ${inspected.format.name} Stream" },
+            url = probe.finalUrl,
+            quality = quality,
+            format = inspected.format,
+            headers = probe.effectiveHeaders.ifEmpty { headers },
+            subtitles = inspected.subtitles,
+            isLive = inspected.isLive,
+            drmInformation = inspected.drmInformation,
+            sourceOrigin = originTag,
+            isVerified = true,
+            verifiedHttpStatus = probe.statusCode,
+            resolutionHeight = resolvedHeight,
+            bitrateKbps = inspected.maxBitrateKbps,
+            probeNote = buildString {
+                append("Verified Direct ${inspected.format.name} (HTTP ${probe.statusCode})")
+                dispositionFile?.takeIf { it.isNotBlank() }?.let { append(" • ${it.take(32)}") }
+            }
+        )
+    }
+
     companion object {
         private const val MAX_CONCURRENT_PROBES = 3
         private const val MAX_STREAM_PROBES = 6
         private const val MAX_EXTENSIONLESS_PROBES = 4
+
+        private val DISPOSITION_FILENAME_STAR_REGEX = Regex("""filename\*\s*=\s*(?:UTF-8''|utf-8'')?([^;\s]+)""", RegexOption.IGNORE_CASE)
+        private val DISPOSITION_FILENAME_REGEX = Regex("""filename\s*=\s*"?([^";\r\n]+)"?""", RegexOption.IGNORE_CASE)
+
+        fun extractFilenameFromDisposition(contentDisposition: String?): String? {
+            if (contentDisposition.isNullOrBlank()) return null
+            val star = DISPOSITION_FILENAME_STAR_REGEX.find(contentDisposition)?.groupValues?.getOrNull(1)?.trim()
+            if (!star.isNullOrBlank()) {
+                return try {
+                    java.net.URLDecoder.decode(star, "UTF-8")
+                } catch (_: Exception) {
+                    star
+                }
+            }
+            return DISPOSITION_FILENAME_REGEX.find(contentDisposition)?.groupValues?.getOrNull(1)?.trim()
+        }
 
         private val HLS_RESOLUTION_REGEX = Regex("""RESOLUTION\s*=\s*(\d{2,5})x(\d{2,5})""", RegexOption.IGNORE_CASE)
         private val HLS_BANDWIDTH_REGEX = Regex("""(?:AVERAGE-)?BANDWIDTH\s*=\s*(\d+)""", RegexOption.IGNORE_CASE)
@@ -246,7 +327,8 @@ class StreamHealthProber(
             url: String,
             contentType: String?,
             bytes: ByteArray,
-            fallbackFormat: StreamFormat = StreamFormat.UNKNOWN
+            fallbackFormat: StreamFormat = StreamFormat.UNKNOWN,
+            contentDisposition: String? = null
         ): ManifestInspection {
             val mimeLower = contentType?.lowercase(Locale.ROOT).orEmpty()
             val textSample = if (bytes.isNotEmpty()) {
@@ -286,6 +368,15 @@ class StreamHealthProber(
             val mimeFormat = DeepStreamExtractor.classifyStreamFormat(url, contentType)
             if (DeepStreamExtractor.isPlayableDirectFormat(mimeFormat)) {
                 return ManifestInspection(format = mimeFormat)
+            }
+
+            // 6. Content-Disposition attachment filename fallback (e.g. filename="Movie.1080p.mkv" served as octet-stream)
+            val dispositionFilename = extractFilenameFromDisposition(contentDisposition)
+            if (!dispositionFilename.isNullOrBlank()) {
+                val dispositionFormat = DeepStreamExtractor.classifyStreamFormat(dispositionFilename)
+                if (DeepStreamExtractor.isPlayableDirectFormat(dispositionFormat)) {
+                    return ManifestInspection(format = dispositionFormat)
+                }
             }
 
             return ManifestInspection(format = fallbackFormat)

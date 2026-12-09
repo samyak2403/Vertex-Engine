@@ -14,7 +14,8 @@ data class EmbedCandidate(
     val url: String,
     val label: String,
     val parentUrl: String,
-    val priority: Int = 0
+    val priority: Int = 0,
+    val formPostFields: Map<String, String>? = null
 )
 
 data class DeepStreamExtractionResult(
@@ -168,7 +169,8 @@ object DeepStreamExtractor {
             mime.contains("mpegurl") || mime.contains("application/vnd.apple.mpegurl") || mime.contains("x-mpegurl") -> return StreamFormat.HLS
             mime.contains("dash+xml") || mime.contains("application/dash") -> return StreamFormat.DASH
             mime.contains("video/mp4") || mime.contains("video/quicktime") || mime.contains("video/x-matroska") ||
-                mime.contains("video/x-m4v") || mime.contains("video/3gpp") -> return StreamFormat.MP4
+                mime.contains("video/matroska") || mime.contains("video/x-m4v") || mime.contains("video/3gpp") ||
+                mime.contains("video/x-msvideo") -> return StreamFormat.MP4
             mime.contains("video/webm") -> return StreamFormat.WEBM
             mime.startsWith("audio/") -> return StreamFormat.AUDIO
         }
@@ -180,7 +182,8 @@ object DeepStreamExtractor {
         return when {
             cleanPath.endsWith(".m3u8") || cleanPath.endsWith(".m3u") -> StreamFormat.HLS
             cleanPath.endsWith(".mpd") -> StreamFormat.DASH
-            cleanPath.endsWith(".mp4") || cleanPath.endsWith(".m4v") || cleanPath.endsWith(".mov") || cleanPath.endsWith(".mkv") -> StreamFormat.MP4
+            cleanPath.endsWith(".mp4") || cleanPath.endsWith(".m4v") || cleanPath.endsWith(".mov") ||
+                cleanPath.endsWith(".mkv") || cleanPath.endsWith(".avi") -> StreamFormat.MP4
             cleanPath.endsWith(".webm") -> StreamFormat.WEBM
             cleanPath.endsWith(".mp3") || cleanPath.endsWith(".aac") || cleanPath.endsWith(".m4a") ||
                 cleanPath.endsWith(".ogg") || cleanPath.endsWith(".opus") || cleanPath.endsWith(".flac") -> StreamFormat.AUDIO
@@ -683,8 +686,8 @@ object DeepStreamExtractor {
         return DeepStreamExtractionResult(
             streams = streams.distinctBy { it.url },
             embedCandidates = embedCandidates
-                .filterNot { it.url.equals(baseUrl, ignoreCase = true) }
-                .distinctBy { it.url }
+                .filterNot { it.formPostFields.isNullOrEmpty() && it.url.equals(baseUrl, ignoreCase = true) }
+                .distinctBy { it.url to (it.formPostFields?.entries?.sortedBy { e -> e.key }?.joinToString("&") { e -> "${e.key}=${e.value}" } ?: "") }
                 .sortedByDescending { it.priority },
             subtitles = subtitles,
             traceNotes = traceNotes,
@@ -910,7 +913,7 @@ object DeepStreamExtractor {
         return cleaned
     }
 
-    private fun isBlockedEmbedUrl(url: String): Boolean {
+    internal fun isBlockedEmbedUrl(url: String): Boolean {
         val lower = url.lowercase(Locale.ROOT)
         if (NON_MEDIA_EXTENSIONS.any { lower.substringBefore('?').endsWith(it) }) return true
         return BLOCKED_EMBED_HOST_TOKENS.any { lower.contains(it) }

@@ -20,14 +20,14 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -63,7 +63,9 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
 import com.example.ui.theme.MonoFontFamily
 import com.example.ui.theme.TelemetryVerified
+import com.vertex.providerengine.discovery.StreamHealthProber
 import com.vertex.providerengine.models.MediaStream
+import com.vertex.providerengine.models.StreamFormat
 import com.vertex.providerengine.network.DomainNormalizer
 import com.vertex.providerengine.network.NetworkSecurityPolicy
 import com.vertex.providerengine.network.UrlValidationResult
@@ -76,7 +78,6 @@ import java.io.ByteArrayInputStream
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArraySet
 
-@OptIn(ExperimentalLayoutApi::class)
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 fun LiveWebViewStreamSniffer(
@@ -261,27 +262,32 @@ fun LiveWebViewStreamSniffer(
                     }
                 }
 
-                // Quick-switch chips between Main Page & discovered Embed Players
+                // Quick-switch horizontal strip between Main Page & discovered Embed/Mirror Links
                 if (embedOptions.isNotEmpty()) {
-                    FlowRow(
+                    LazyRow(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
-                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                        modifier = Modifier.fillMaxWidth()
                     ) {
                         if (pageUrl.isNotBlank()) {
-                            FilterChip(
-                                selected = targetUrl == pageUrl,
-                                onClick = { onSelectSnifferUrl(pageUrl) },
-                                label = { Text(stringResource(R.string.stream_sniffer_main_page)) },
-                                modifier = Modifier.testTag("sniffer_source_main_page")
-                            )
+                            item(key = "sniffer_main_page") {
+                                FilterChip(
+                                    selected = targetUrl == pageUrl,
+                                    onClick = { onSelectSnifferUrl(pageUrl) },
+                                    label = { Text(stringResource(R.string.stream_sniffer_main_page)) },
+                                    modifier = Modifier.testTag("sniffer_source_main_page")
+                                )
+                            }
                         }
-                        embedOptions.forEachIndexed { idx, embed ->
+                        itemsIndexed(
+                            items = embedOptions,
+                            key = { idx, embed -> "${embed.url}_$idx" }
+                        ) { idx, embed ->
                             FilterChip(
                                 selected = targetUrl == embed.url,
                                 onClick = { onSelectSnifferUrl(embed.url) },
                                 label = {
                                     Text(
-                                        text = embed.server.take(24),
+                                        text = embed.server.take(28),
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -347,6 +353,65 @@ fun LiveWebViewStreamSniffer(
                                 webChromeClient = object : WebChromeClient() {
                                     override fun onProgressChanged(view: WebView?, newProgress: Int) {
                                         loadProgress = newProgress
+                                    }
+                                }
+
+                                // Intercept direct MKV/MP4/WebM/attachment downloads triggered inside Live Sniffer
+                                setDownloadListener { downloadUrl, _, contentDisposition, mimetype, _ ->
+                                    if (downloadUrl.isNullOrBlank()) return@setDownloadListener
+                                    if (UrlValidator.validate(downloadUrl, policy) !is UrlValidationResult.Valid) {
+                                        return@setDownloadListener
+                                    }
+                                    val dispositionFile = StreamHealthProber.extractFilenameFromDisposition(contentDisposition)
+                                    val classified = DeepStreamExtractor.classifyStreamFormat(downloadUrl, mimetype)
+                                        .takeIf { DeepStreamExtractor.isPlayableDirectFormat(it) }
+                                        ?: dispositionFile?.let { DeepStreamExtractor.classifyStreamFormat(it) }
+                                            ?.takeIf { DeepStreamExtractor.isPlayableDirectFormat(it) }
+                                        ?: run {
+                                            val mimeLower = mimetype.orEmpty().lowercase(Locale.ROOT)
+                                            if (mimeLower.startsWith("video/") || mimeLower.contains("octet-stream")) {
+                                                StreamFormat.MP4
+                                            } else {
+                                                StreamFormat.UNKNOWN
+                                            }
+                                        }
+
+                                    if (DeepStreamExtractor.isPlayableDirectFormat(classified) && seenUrls.add(downloadUrl)) {
+                                        val downloadCookie = try {
+                                            CookieManager.getInstance().getCookie(downloadUrl)
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                        val pageCookie = try {
+                                            CookieManager.getInstance().getCookie(currentLoadedUrl)
+                                        } catch (_: Exception) {
+                                            null
+                                        }
+                                        val quality = dispositionFile?.let { DeepStreamExtractor.inferQualityFromUrl(it) }
+                                            ?: DeepStreamExtractor.inferQualityFromUrl(downloadUrl)
+                                        val captured = MediaStream(
+                                            id = "live_dl_${downloadUrl.hashCode()}",
+                                            server = dispositionFile?.take(28)?.ifBlank { null }
+                                                ?: "Direct ${classified.name} Stream",
+                                            url = downloadUrl,
+                                            quality = quality,
+                                            format = classified,
+                                            headers = DeepStreamExtractor.buildPlaybackHeaders(
+                                                sourcePageUrl = currentLoadedUrl,
+                                                userAgent = userAgent
+                                            ),
+                                            subtitles = capturedSubtitles.values.toList(),
+                                            sourceOrigin = "LIVE_SNIFF"
+                                        )
+                                        mainHandler.post {
+                                            if (!pageCookie.isNullOrBlank()) {
+                                                latestOnSyncCookies(currentLoadedUrl, pageCookie)
+                                            }
+                                            if (!downloadCookie.isNullOrBlank()) {
+                                                latestOnSyncCookies(downloadUrl, downloadCookie)
+                                            }
+                                            latestOnStreamCaptured(captured)
+                                        }
                                     }
                                 }
 

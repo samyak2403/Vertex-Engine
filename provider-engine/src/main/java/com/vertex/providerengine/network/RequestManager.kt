@@ -9,6 +9,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.FormBody
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -191,6 +192,7 @@ class RequestManager(
         val finalUrl: String,
         val statusCode: Int?,
         val contentType: String?,
+        val contentDisposition: String? = null,
         val sampleBytes: ByteArray = ByteArray(0),
         val effectiveHeaders: Map<String, String> = emptyMap(),
         val reachedServer: Boolean = false,
@@ -308,6 +310,7 @@ class RequestManager(
                     }
 
                     val contentType = response.header("Content-Type")
+                    val contentDisposition = response.header("Content-Disposition")
                     val bytes = if (code in 200..299) {
                         val out = ByteArrayOutputStream()
                         val buf = ByteArray(4096)
@@ -329,6 +332,7 @@ class RequestManager(
                         finalUrl = currentUrl,
                         statusCode = code,
                         contentType = contentType,
+                        contentDisposition = contentDisposition,
                         sampleBytes = bytes,
                         effectiveHeaders = headersToUse,
                         reachedServer = true
@@ -376,6 +380,134 @@ class RequestManager(
                 reachedServer = false,
                 errorMessage = e.message
             )
+        }
+    }
+
+    /**
+     * Submits a public, non-authentication URL-encoded HTML form (e.g. intermediate redirector or
+     * mirror gateway with hidden token inputs) using hop-by-hop SSRF validation.
+     */
+    suspend fun postForm(
+        url: String,
+        formFields: Map<String, String>,
+        policy: NetworkSecurityPolicy = NetworkSecurityPolicy(),
+        customHeaders: Map<String, String> = emptyMap()
+    ): ProviderResult<HttpFetchResponse> = withContext(Dispatchers.IO) {
+        val initialValidation = UrlValidator.validate(url, policy)
+        val normalizedStart = when (initialValidation) {
+            is UrlValidationResult.Invalid -> {
+                return@withContext ProviderResult.failure(
+                    code = if (initialValidation.isSecurityViolation) ErrorCode.SECURITY_BLOCKED else ErrorCode.INVALID_URL,
+                    message = initialValidation.reason,
+                    source = url,
+                    url = url,
+                    recoverable = false
+                )
+            }
+            is UrlValidationResult.Valid -> initialValidation.normalized.requestUrl
+        }
+
+        val sanitizedHeaders = sanitizeHeaders(customHeaders)
+        try {
+            concurrencyLimiter.withPermit {
+                var currentUrl = normalizedStart
+                val redirects = mutableListOf<String>()
+                var usePost = true
+
+                for (hop in 0..policy.maxRedirects) {
+                    val validation = UrlValidator.validate(currentUrl, policy)
+                    if (validation is UrlValidationResult.Invalid) {
+                        return@withPermit ProviderResult.failure(
+                            code = if (validation.isSecurityViolation) ErrorCode.SECURITY_BLOCKED else ErrorCode.INVALID_URL,
+                            message = "Blocked target on hop $hop: ${validation.reason}",
+                            source = currentUrl,
+                            url = currentUrl,
+                            recoverable = false
+                        )
+                    }
+
+                    val requestBuilder = Request.Builder()
+                        .url(currentUrl)
+                        .header("User-Agent", HttpClientFactory.DEFAULT_USER_AGENT)
+                        .header("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8")
+                        .header("Accept-Language", "en-US,en;q=0.9")
+
+                    sanitizedHeaders.forEach { (k, v) ->
+                        if (hop == 0 || !k.equals("Origin", ignoreCase = true)) {
+                            requestBuilder.header(k, v)
+                        }
+                    }
+
+                    if (usePost) {
+                        val formBody = FormBody.Builder().apply {
+                            formFields.forEach { (k, v) -> add(k, v) }
+                        }.build()
+                        requestBuilder.post(formBody)
+                    }
+
+                    httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                        val code = response.code
+                        if (code in setOf(301, 302, 303, 307, 308)) {
+                            val location = response.header("Location")
+                                ?: return@withPermit ProviderResult.failure(
+                                    code = ErrorCode.HTTP_ERROR,
+                                    message = "Redirect response $code missing Location header.",
+                                    source = currentUrl,
+                                    httpStatus = code,
+                                    url = currentUrl,
+                                    recoverable = false
+                                )
+                            val resolvedNext = DomainNormalizer.resolveRelativeUrl(currentUrl, location)
+                                ?: return@withPermit ProviderResult.failure(
+                                    code = ErrorCode.SECURITY_BLOCKED,
+                                    message = "Blocked unsafe redirect target '$location'.",
+                                    source = currentUrl,
+                                    httpStatus = code,
+                                    url = currentUrl,
+                                    recoverable = false
+                                )
+                            if (currentUrl.startsWith("https://") && resolvedNext.startsWith("http://") && !policy.allowHttp) {
+                                return@withPermit ProviderResult.failure(
+                                    code = ErrorCode.SECURITY_BLOCKED,
+                                    message = "Blocked insecure HTTPS to HTTP redirect to $resolvedNext.",
+                                    source = currentUrl,
+                                    httpStatus = code,
+                                    url = resolvedNext,
+                                    recoverable = false
+                                )
+                            }
+                            if (hop == policy.maxRedirects) {
+                                return@withPermit ProviderResult.failure(
+                                    code = ErrorCode.HTTP_ERROR,
+                                    message = "Exceeded maximum redirect limit (${policy.maxRedirects}).",
+                                    source = currentUrl,
+                                    httpStatus = code,
+                                    url = resolvedNext,
+                                    recoverable = false
+                                )
+                            }
+                            redirects.add(currentUrl)
+                            currentUrl = resolvedNext
+                            if (code in setOf(301, 302, 303)) {
+                                usePost = false
+                            }
+                            return@use
+                        }
+                        return@withPermit processFinalResponse(response, currentUrl, redirects, policy)
+                    }
+                }
+                ProviderResult.failure(
+                    code = ErrorCode.HTTP_ERROR,
+                    message = "Form redirect chain did not resolve.",
+                    source = currentUrl,
+                    url = currentUrl,
+                    recoverable = false
+                )
+            }
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            mapException(e, normalizedStart)
         }
     }
 
